@@ -81,20 +81,32 @@ terraform apply -var "app_image=$REPO:1" -var "health_check_path=/health"
 
 ## Running the API locally
 
+Requires **Python 3.10 or newer** (`python3 --version`; the macOS system Python 3.9 will not work).
+
 ```bash
-python -m venv .venv
-source .venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
 pip install -r requirements-dev.txt
-uvicorn app.main:app --reload
+python -m uvicorn app.main:app --reload
 ```
 
-The app uses your normal AWS credentials (`AWS_PROFILE` or environment variables).
+The app uses your normal AWS credentials (`AWS_PROFILE` or environment variables). With no region configured it uses `ap-south-1`, the Terraform default.
+
+### Quick demo (no AWS account needed)
+
+```bash
+CHAOS_PILOT_DEMO_DATA=true python -m uvicorn app.main:app --reload    # Windows PowerShell: $env:CHAOS_PILOT_DEMO_DATA="true"; python -m uvicorn app.main:app
+```
+
+Open http://127.0.0.1:8000. Demo mode uses fake scenarios and touches no AWS. On startup it seeds 13 sample incidents one at a time, which takes about 30 seconds; starting a scenario during that time returns `403 Another experiment is already running`. The dashboard loads Chart.js and fonts from a CDN, so charts need internet access.
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `AWS_REGION` | `ap-south-1` | Region of the test environment (falls back to your AWS profile, then `ap-south-1`). |
 | `CHAOS_PILOT_INVESTIGATOR` | `rules` | `rules` (built-in rules) or `llm` (Claude; needs `ANTHROPIC_API_KEY`). |
 | `CHAOS_PILOT_LLM_MODEL` | `claude-opus-5-5` | Model used when the investigator is `llm`. |
 | `CHAOS_PILOT_LLM_TIMEOUT` | `60` | Seconds to wait for the model before falling back to the rules. |
+| `CHAOS_PILOT_DEMO_DATA` | `false` | `true` runs a fake engine with seeded sample incidents and no AWS calls. |
 | `CHAOS_PILOT_EXPERIMENTS_ENABLED` | `false` | Kill switch. Experiments are refused unless this is `true`. |
 | `CHAOS_PILOT_CLUSTER` | `chaos-pilot-cluster` | ECS cluster experiments may target. |
 | `CHAOS_PILOT_SERVICE` | `chaos-pilot-service` | Only tasks of this service may be stopped. |

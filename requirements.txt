@@ -1,4 +1,7 @@
-fastapi>=0.110
-uvicorn[standard]>=0.29
-boto3>=1.34
-anthropic>=0.40
+# Pinned to versions verified together (290 tests passing, Python 3.10). Bump deliberately.
+fastapi==0.162.5
+starlette==1.7.0
+pydantic==2.14.4
+uvicorn[standard]==0.54.0
+boto3==1.44.17
+anthropic==2.16.0

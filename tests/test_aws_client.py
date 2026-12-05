@@ -121,3 +121,13 @@ def test_timeout_during_verification_fails_the_incident_with_the_error_on_the_ti
     assert "ConnectTimeoutError" in incident.failure_reason
     assert any("ConnectTimeoutError" in e.note for e in incident.timeline)
     assert scenario.cleaned_up
+
+
+def test_client_falls_back_to_default_region_when_none_is_configured():
+    # Without this, a machine with no AWS config gets NoRegionError on every API call.
+    assert make_client("ecs").meta.region_name == "ap-south-1"
+
+
+def test_client_uses_the_configured_region(monkeypatch):
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+    assert make_client("ecs").meta.region_name == "eu-west-1"

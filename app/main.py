@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from app import analytics, incident_view
 from app.catalog import build_scenarios
 from app.reports import render_markdown
+from chaos_pilot.core.aws import resolved_region
 from chaos_pilot.core.engine import ChaosEngine
 from chaos_pilot.experiments.task_failure import ExperimentNotAllowed
 from chaos_pilot.policy.engine import DEFAULT_RULES
@@ -145,8 +146,7 @@ def api_config(engine: ChaosEngine = Depends(get_engine)):
         "workload": {
             "cluster": engine.cluster,
             "service": engine.service,
-            "region": "mocked" if is_demo(engine)
-            else os.getenv("AWS_REGION") or os.getenv("AWS_DEFAULT_REGION") or None,
+            "region": "mocked" if is_demo(engine) else resolved_region(),
         },
         "approval_timeout_seconds": engine.pipeline.approval_timeout,
         "actions": {

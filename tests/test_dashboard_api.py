@@ -34,7 +34,7 @@ def test_config_reports_gate_workload_actions_and_timeout(client, monkeypatch):
     config = client.get("/api/config").json()
     assert config["experiments_enabled"] is True and config["busy"] is False
     assert config["kill_switch"]["engaged"] is False
-    assert config["workload"]["region"] is None
+    assert config["workload"]["region"] == "ap-south-1"  # default when nothing is configured
     assert config["workload"]["service"] == engine().service
     assert config["approval_timeout_seconds"] == 5
     assert config["actions"]["rollback_to_previous_revision"] == {
@@ -43,8 +43,8 @@ def test_config_reports_gate_workload_actions_and_timeout(client, monkeypatch):
 
 
 def test_config_region_comes_from_the_environment(client, monkeypatch):
-    monkeypatch.setenv("AWS_DEFAULT_REGION", "ap-south-1")
-    assert client.get("/api/config").json()["workload"]["region"] == "ap-south-1"
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "eu-west-1")
+    assert client.get("/api/config").json()["workload"]["region"] == "eu-west-1"
 
 
 def test_config_reflects_disabled_gate_busy_and_kill_switch(client, monkeypatch):
