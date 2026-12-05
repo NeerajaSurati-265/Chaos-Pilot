@@ -2,7 +2,7 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-from fastapi import Depends, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -10,7 +10,7 @@ from app import analytics, incident_view
 from app.catalog import build_scenarios
 from app.reports import render_markdown
 from chaos_pilot.core.aws import resolved_region
-from chaos_pilot.core.engine import ChaosEngine
+from chaos_pilot.core.engine import AcknowledgeRefused, ChaosEngine, CleanupUnverified
 from chaos_pilot.experiments.task_failure import ExperimentNotAllowed
 from chaos_pilot.policy.engine import DEFAULT_RULES
 
@@ -99,6 +99,8 @@ def task_failure(task_id: str, engine: ChaosEngine = Depends(get_engine)):
 def start_scenario(name: str, engine: ChaosEngine = Depends(get_engine)):
     try:
         incident = engine.start_scenario(name)
+    except CleanupUnverified as error:
+        raise HTTPException(status_code=409, detail=str(error))
     except ExperimentNotAllowed as error:
         raise HTTPException(status_code=403, detail=str(error))
     return {"incident_id": incident.id, "state": incident.state.value}
@@ -135,6 +137,18 @@ def reject(incident_id: str, engine: ChaosEngine = Depends(get_engine)):
     return {"incident_id": incident_id, "approved": False}
 
 
+@app.post("/incidents/{incident_id}/cleanup/acknowledge")
+def acknowledge_cleanup(
+    incident_id: str, reason: str = Query(..., min_length=1),
+    engine: ChaosEngine = Depends(get_engine),
+):
+    try:
+        gate = engine.acknowledge_cleanup(incident_id, reason)
+    except AcknowledgeRefused as error:
+        raise HTTPException(status_code=error.status, detail=str(error))
+    return {"incident_id": incident_id, "acknowledged": True, "cleanup_gate": gate}
+
+
 @app.get("/api/config")
 def api_config(engine: ChaosEngine = Depends(get_engine)):
     status = engine.get_status()
@@ -142,6 +156,7 @@ def api_config(engine: ChaosEngine = Depends(get_engine)):
         "experiments_enabled": status["experiments_enabled"],
         "busy": status["status"] == "busy",
         "demo": is_demo(engine),
+        "cleanup_gate": engine.cleanup_gate(),
         "kill_switch": engine.kill_switch.status(),
         "workload": {
             "cluster": engine.cluster,

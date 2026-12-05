@@ -138,7 +138,7 @@ def test_unclear_evidence_is_escalated_and_not_remediated():
     assert scenario.cleaned_up
     assert "ESCALATE: escalate_to_human" in notes
     assert any("AI recommended human review" in note for note in notes)
-    assert notes[-1].startswith("Cleanup completed")
+    assert notes[-2].startswith("Cleanup completed")
     assert report["state"] == "ESCALATED"
     assert report["recommended_action"] == "escalate_to_human"
     assert report["policy_decision"] == "ESCALATE"
@@ -172,7 +172,7 @@ def test_cleanup_failure_on_an_escalated_incident_is_recorded():
 
     assert incident.state is S.ESCALATED
     assert incident.cleanup.error == "AWS throttled"
-    assert incident.timeline[-1].note.startswith("Cleanup failed: AWS throttled")
+    assert incident.timeline[-2].note.startswith("Cleanup failed: AWS throttled")
 
 
 def test_escalated_incident_cannot_be_approved_or_rejected():

@@ -222,6 +222,12 @@ class ConfigChangeScenario:
         self._poll(recovered, self.verify_timeout)
         return VerificationResult(checks=checks)
 
+    def note_remediation(self, action: str) -> None:
+        # Called only after the executor succeeded: the rule is back, so cleanup must not
+        # re-add it. Any other outcome leaves rule_removed True and cleanup re-adds as before.
+        if action == "restore_security_group_rule":
+            self.rule_removed = False
+
     def cleanup(self) -> str | None:
         # Only restore a rule that was confirmed present before injection; otherwise this
         # would add a rule the scenario never removed. Returns the reason if skipped.

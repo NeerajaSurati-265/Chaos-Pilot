@@ -3,7 +3,7 @@ Running log of changes and design decisions. Plain text, lines under 100 charact
 Rule: every code change or design decision adds an entry here in the same change.
 Sources: README.md, git history, and the code in chaos_pilot/, app/ and tests/.
 Anything not backed by those is marked "source: project owner" or listed under OPEN QUESTIONS.
-Last updated: 2026-11-01
+Last updated: 2026-11-10
 
 
 1. FROZEN MVP DECISIONS
@@ -12,7 +12,8 @@ Last updated: 2026-11-01
 D1  Workflow
     inject -> detect -> AI investigator -> policy engine -> remediate / request approval
     -> verify -> notify
-    In code: chaos_pilot/core/pipeline.py runs every step except notify (not built, see 5).
+    In code: chaos_pilot/core/pipeline.py runs every step; NOTIFY (log + timeline) runs once
+    when an incident is terminal (2026-11-10).
 
 D2  Detection is deterministic; the AI never decides whether an incident exists.
     In code: each scenario's detect() polls ECS, ALB and EC2 and applies fixed thresholds.
@@ -46,6 +47,52 @@ D7  Scope guard: no databases, queues, multi-account support or extra integratio
 ------------------------------------------------------------------------------------------------
 Format: date | commit | component
         What / Why / Files
+
+2026-11-10 | uncommitted | Pipeline gaps: NOTIFY, escalation hand-off, cleanup gate, 2 fixes
+  What:  1. NOTIFY. New chaos_pilot/notify/ (Notification, Notifier protocol, LogNotifier).
+            Pipeline.run() calls the notifier exactly once when an incident is terminal
+            (RESOLVED, FAILED, REJECTED, ESCALATED, ABORTED), after cleanup so the payload can
+            say whether the revert was verified. Payload: incident id, scenario, state, likely
+            cause, policy decision, executed action, verification result, recovery_seconds,
+            human intervention, plus failure_reason and cleanup_verified. The pipeline adds one
+            timeline entry ("Notification sent: <STATE>"). A notifier error is logged and
+            recorded as "Notification failed: ..." on the timeline; it never changes the state.
+         2. Escalation hand-off. An ESCALATED notification has needs_human_attention=true, the
+            policy reasons as escalation_reason and the evidence (signals + diagnosis); logged at
+            WARNING. No new states.
+         3. Cleanup gate (roadmap 7a). ChaosEngine.start_scenario refuses with HTTP 409 while the
+            most recent incident's cleanup was attempted and not verified, until
+            POST /incidents/{id}/cleanup/acknowledge?reason=... (reason required, recorded on that
+            incident's timeline and in report().cleanup_acknowledgement). The check runs inside
+            the same lock as _running, so two simultaneous starts cannot both pass; acknowledge
+            takes that lock without waiting. /api/config exposes cleanup_gate; the dashboard
+            shows a banner with an Acknowledge button. Demo cleanup always verifies, so demo mode
+            is unaffected.
+         4. allowed_actions now come from the policy instance's rules (ChaosEngine takes an
+            optional policy argument), not DEFAULT_RULES.
+         5. Redundant cleanup call. Pipeline calls the optional scenario.note_remediation(action)
+            after a SUCCEEDED remediation; ConfigChangeScenario then sets rule_removed=False for
+            restore_security_group_rule, so cleanup skips the re-add only after a successful
+            restore in this incident. Otherwise cleanup behaves as before (re-add, tolerate
+            Duplicate). It does not rely on a describe after a revoke.
+  Why:   Close the remaining gaps in the frozen workflow; make every outcome visible to a human.
+  Notify decision: log line + timeline entry for the MVP; SNS (or email) later as another
+         Notifier implementation. No external call was added.
+  Known MVP limitation: the cleanup gate lives in memory (it is derived from the in-memory
+         incident store), so an app restart clears it.
+  Side effect: a "Notification sent" entry is now the last timeline entry, after the cleanup
+         note; recovery_seconds is unaffected. Tests that read the last entry now read the
+         second to last.
+  Tests: 322 total. Fixed a race in tests/test_demo_mode.py::test_seeder_never_releases_a_switch_
+         the_user_engaged (it failed about half the runs, also on 9c80cb1): the seeder and pipeline
+         threads both ran the unlocked `if not engaged` before engaging, so the second engage
+         (correctly ignored by the kill switch) appended False. Now check-and-engage is under a
+         lock; assertions unchanged; no product code changed.
+  Files: chaos_pilot/notify/ (new), core/pipeline.py, core/engine.py, incidents/models.py,
+         scenarios/config_change.py, app/main.py, app/static/js/main.js, app/static/js/state.js;
+         tests: test_notify.py, test_cleanup_gate.py, test_engine_allowed.py,
+         test_redundant_cleanup.py (new); test_pipeline.py, test_kill_switch.py,
+         test_report_accuracy.py, test_config_change.py (last-entry index).
 
 2026-11-01 | uncommitted | Dashboard v2, part C2 (analytics + demo mode)
   What:  GET /api/analytics computed by pure functions in app/analytics.py from incident views
@@ -630,8 +677,8 @@ Format: date | commit | component
   - A refused remediation ends the incident as FAILED with "Remediation refused: <reason>",
     never RESOLVED. The pipeline still turns DENY into REJECTED before calling the engine
     (lifecycle unchanged), so the engine's DENY check is a second guard.
-  - allowed_actions comes from DEFAULT_RULES so there is one allow-list (see 5 for the
-    known issue with this).
+  - allowed_actions comes from the policy instance's rules (policy.rules) so there is one
+    allow-list (changed 2026-11-10; it was DEFAULT_RULES).
   - restore_dependency and restore_known_good_config were allow-listed without executors in
     5b75eb4; removed from DEFAULT_RULES on 2026-10-31 (see the change log).
 
@@ -652,16 +699,11 @@ Format: date | commit | component
 
 5. KNOWN ISSUES / NEXT STEPS
 ------------------------------------------------------------------------------------------------
-  - NOTIFY step not built. The pipeline ends at RESOLVED / REJECTED / FAILED.
+  - NOTIFY is log + timeline only (2026-11-10); SNS/email would be another Notifier.
+  - The cleanup gate is in memory; a restart clears it.
   - The LLM investigator is built but not yet evaluated or run against the real API.
-  - Escalation has no notification or hand-off: the incident ends ESCALATED with a timeline
-    entry and a log warning only (was: escalate_to_human ended as REJECTED; fixed 2026-10-31).
-  - core/engine.py builds allowed_actions from DEFAULT_RULES rather than the policy engine's
-    own rules. A PolicyEngine with custom rules would not change what the remediation engine
-    allows.
-  - After RestoreSecurityGroupRule runs, ConfigChangeScenario.rule_removed is still True, so
-    cleanup() calls authorize_security_group_ingress once more and gets
-    InvalidPermission.Duplicate, which is tolerated. Harmless, one extra AWS call.
+  - (Fixed 2026-11-10: ESCALATED now sends a needs-human-attention notification; allowed_actions
+    come from the policy instance; cleanup skips the re-add after a successful restore.)
 
 
   - Remediation runs on whatever AWS credentials the process has. IAM needed: ecs:UpdateService,
@@ -673,7 +715,5 @@ Format: date | commit | component
 
 OPEN QUESTIONS
 ------------------------------------------------------------------------------------------------
-  - What should NOTIFY send, and where? Nothing in the code or history says.
-  - Should allowed_actions come from the policy instance's rules (policy.rules) instead of
-    DEFAULT_RULES?
+  - Where should a real notification go (SNS topic, email)? MVP: log + timeline only.
   - What decides whether Cascading Failure is kept or replaced by Dependency Failure?

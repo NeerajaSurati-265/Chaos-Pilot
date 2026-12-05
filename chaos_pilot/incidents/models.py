@@ -159,6 +159,8 @@ class Incident:
     pre_injection_state: dict | None = None
     injected_fault: dict | None = None
     cleanup: CleanupResult | None = None
+    # Set when a human acknowledges an unverified cleanup (clears the start gate).
+    cleanup_acknowledgement: dict | None = None
     timeline: list[TimelineEvent] = field(default_factory=list)
 
     def __post_init__(self):
@@ -167,6 +169,10 @@ class Incident:
 
     def add_note(self, note: str):
         self.timeline.append(TimelineEvent(self.state, utc_now(), note))
+
+    def acknowledge_cleanup(self, reason: str):
+        self.cleanup_acknowledgement = {"reason": reason, "at": utc_now().isoformat()}
+        self.add_note(f"Unverified cleanup acknowledged by a human: {reason}")
 
     def transition(self, new_state: IncidentState, note: str = ""):
         if self.state in TERMINAL_STATES:
@@ -259,6 +265,7 @@ class Incident:
             "pre_injection_state": self.pre_injection_state,
             "injected_fault": self.injected_fault,
             "cleanup": self.cleanup.to_dict() if self.cleanup else None,
+            "cleanup_acknowledgement": self.cleanup_acknowledgement,
             "timeline": [
                 {"state": e.state.value, "at": e.at.isoformat(), "note": e.note}
                 for e in self.timeline

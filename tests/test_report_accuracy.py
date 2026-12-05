@@ -251,7 +251,7 @@ def test_verified_cleanup_is_recorded():
         attempted=True, succeeded=True, error=None, verified=True,
         verification_detail="fake revert check",
     )
-    assert incident.timeline[-1].note == "Cleanup completed, revert verified: fake revert check"
+    assert incident.timeline[-2].note == "Cleanup completed, revert verified: fake revert check"
 
 
 def test_unverified_cleanup_is_recorded_honestly_and_state_is_unchanged(caplog):
@@ -264,7 +264,7 @@ def test_unverified_cleanup_is_recorded_honestly_and_state_is_unchanged(caplog):
     assert incident.cleanup.succeeded is True
     assert incident.cleanup.verified is False
     assert incident.report()["cleanup"]["verified"] is False
-    assert "revert NOT verified" in incident.timeline[-1].note
+    assert "revert NOT verified" in incident.timeline[-2].note
     assert any(incident.id in r.getMessage() and "not verified" in r.getMessage()
                for r in caplog.records)
 
@@ -283,7 +283,7 @@ def test_cleanup_that_raises_records_the_error_and_still_verifies():
     assert incident.cleanup.succeeded is False
     assert incident.cleanup.error == "AWS throttled"
     assert incident.cleanup.verified is False
-    assert incident.timeline[-1].note.startswith("Cleanup failed: AWS throttled")
+    assert incident.timeline[-2].note.startswith("Cleanup failed: AWS throttled")
 
 
 def test_verification_error_is_recorded_as_not_verified():
@@ -314,7 +314,7 @@ def test_cleanup_is_skipped_when_nothing_was_injected():
         attempted=False, skipped_reason="nothing was injected"
     )
     assert not scenario.cleaned_up
-    assert incident.timeline[-1].note == "Cleanup skipped: nothing was injected"
+    assert incident.timeline[-2].note == "Cleanup skipped: nothing was injected"
 
 
 # --- report -------------------------------------------------------------------------

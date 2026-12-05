@@ -146,17 +146,17 @@ git status && git diff --stat && git diff
 
 ## 7. Current status (1 Nov 2026)
 
-All 290 tests pass (mocked AWS). `terraform fmt -check` / `terraform validate` were clean at the 27 Oct audit and Terraform has not been touched since [verify].
+All 322 tests pass (mocked AWS). `terraform fmt -check` / `terraform validate` were clean at the 27 Oct audit and Terraform has not been touched since [verify].
 
 | Component | Status |
 |---|---|
 | Incident model + lifecycle | Done |
 | Deterministic detection | Done for Bad Deployment and Config Change |
 | AI Investigator | Done (rule-based default, optional Claude with fallback; never run against real API) |
-| Policy Engine | Done, including an incident-type → permitted-actions check and an `ESCALATE` decision that ends as `ESCALATED`; escalation has no notification or hand-off yet |
+| Policy Engine | Done, including an incident-type → permitted-actions check and an `ESCALATE` decision that ends as `ESCALATED`; escalation sends a needs-human-attention notification |
 | Remediation Engine | Done with 2 executors (`rollback_to_previous_revision`, `restore_security_group_rule`), preconditions and structured SUCCEEDED/FAILED results; the allow-listed actions that had no executor were removed |
 | Verification | Done, uses real AWS state |
-| Notification | Missing (destination is an open question in `decisions.txt`) |
+| Notification | Done (MVP): `chaos_pilot/notify/`, `LogNotifier` = log line + timeline entry once per terminal state; ESCALATED is marked as needing human attention; SNS/email not built |
 | Dashboard | Done (C1 + C2): sidebar, KPIs, scenario picker, incident page with flowchart, AI vs policy panels, approval card, report downloads and `/reports/{id}`, Analytics page fed by `GET /api/analytics`, opt-in demo mode (`CHAOS_PILOT_DEMO_DATA=true`, separate store, fake scenarios, no boto3). JS is syntax-checked with node but never run in a browser, so behaviour there is unverified. Unauthenticated: local use only |
 | Kill switch | Done (in tests): in-memory runtime switch (`core/killswitch.py`) with `GET /kill-switch`, `POST /kill-switch/engage`, `POST /kill-switch/release`; blocks new starts, aborts a running incident at checkpoints, cleans up, ends `ABORTED`. Env gate unchanged. Endpoints unauthenticated; a restart releases it |
 | AWS timeouts / retries | Done: every boto3 client comes from `chaos_pilot/core/aws.py` (connect 5 s, read 15 s, standard retries, `max_attempts` 3) |
@@ -170,7 +170,7 @@ All 290 tests pass (mocked AWS). `terraform fmt -check` / `terraform validate` w
 ### Known weaknesses
 
 1. ~~**Policy doesn't check that the AI's action fits the incident type.**~~ **Fixed:** `SCENARIO_ACTIONS` in `policy/engine.py` maps each scenario to its permitted action; a mismatch is DENY.
-2. ~~After REJECTED / FAILED, cleanup silently reverts the fault and nothing verifies the revert worked.~~ **Fixed:** `verify_cleanup()` reads the state back and the result is in the report. Remaining gap: nothing stops a new start while the last cleanup is unverified (see roadmap 7a).
+2. ~~After REJECTED / FAILED, cleanup silently reverts the fault and nothing verifies the revert worked.~~ **Fixed:** `verify_cleanup()` reads the state back and the result is in the report. Starts are refused (409) while the last cleanup is unverified until acknowledged (roadmap 7a, in memory only).
 3. **No IAM role for Chaos-Pilot itself**; app runs with local credentials. Code needs: `ecs:UpdateService`, `ecs:DescribeServices`, `ecs:DescribeTaskDefinition`, `ec2:AuthorizeSecurityGroupIngress`, `ec2:DescribeSecurityGroups` (plus whatever injectors use).
 4. ~~**No explicit boto3 timeouts/retries** (60 s defaults).~~ **Fixed:** one factory, `chaos_pilot/core/aws.py`. Polling loops keep their own deadlines; the last check can overrun a deadline by one check's worst-case AWS calls.
 5. ~~Incident enters `INJECTED` before injection runs; injected fault and cleanup result have no report fields.~~ **Fixed:** `PENDING` until `inject()` succeeds; `injected_fault`, `pre_injection_state` and `cleanup` are in the report.
@@ -194,7 +194,7 @@ Plan: few, larger sessions run **sequentially** to save usage. One branch per se
 ### Session C: dashboard
 7. **Done (C1 + C2):** UI on the existing JSON API (no heavy framework unless already used): pick + trigger scenario, live lifecycle/timeline, **AI diagnosis shown separately from policy decision**, approve/reject buttons, final report with recovery duration and verification result, FAILED shown honestly.
 
-7a. **Not implemented:** refuse new starts while the last incident's cleanup is unverified (`cleanup.verified == false`); needs an explicit acknowledge to clear.
+7a. **Done (in tests):** starts get HTTP 409 while the most recent incident's cleanup is unverified; `POST /incidents/{id}/cleanup/acknowledge?reason=...` clears it and records the reason on that incident. In memory only: a restart clears it.
 
 ### Manual (owner, no agent)
 8. Run Bad Deployment and Config Change **against real AWS**, one at a time, record results (recovery time per scenario). Fix the testapp image / `/health` caveat first.
@@ -205,7 +205,7 @@ Plan: few, larger sessions run **sequentially** to save usage. One branch per se
 11. **Guard**: refuse to inject unless target is tagged as the test workload.
 12. **ECS Task Crash** as a full scenario (optional).
 13. **Dependency Failure** + `restore_dependency` executor; then decide whether Cascading Failure is distinct enough to build.
-14. **Notification**: timeline entry + log line for MVP; optional SNS email.
+14. **Notification**: **Done for MVP** (timeline entry + log line). Optional SNS email still open.
 15. README: architecture, scenario/policy table, safeguards, cost estimate, teardown.
 
 ---
@@ -233,6 +233,6 @@ Plan: few, larger sessions run **sequentially** to save usage. One branch per se
 
 ## 11. Open questions
 
-- Notification destination (see `decisions.txt`).
+- Real notification destination (SNS/email); MVP is log + timeline only.
 - Keep Cascading Failure, or replace it if it overlaps Dependency Failure?
 - Fargate vs EC2 launch type and exact detection signals: confirm in Terraform/code when documenting.

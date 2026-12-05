@@ -332,7 +332,7 @@ def test_inject_failure_on_missing_rule_skips_cleanup_with_a_reason(clients, sce
     assert incident.state is IncidentState.FAILED
     assert incident.cleanup.attempted is False
     assert incident.cleanup.skipped_reason == "rule was not present before injection"
-    assert incident.timeline[-1].note == "Cleanup skipped: rule was not present before injection"
+    assert incident.timeline[-2].note == "Cleanup skipped: rule was not present before injection"
 
 
 def test_cleanup_still_restores_when_the_revoke_failed_but_may_have_applied(clients, scenario):

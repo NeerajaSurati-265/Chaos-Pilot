@@ -11,7 +11,7 @@ from chaos_pilot.incidents.models import Incident
 from chaos_pilot.incidents.store import IncidentStore
 from chaos_pilot.investigator.llm import LLMInvestigator
 from chaos_pilot.investigator.rule_based import RuleBasedInvestigator
-from chaos_pilot.policy.engine import DEFAULT_RULES, PolicyEngine
+from chaos_pilot.policy.engine import PolicyEngine
 from chaos_pilot.remediation.engine import RemediationEngine
 from chaos_pilot.remediation.executors import (
     RestoreSecurityGroupRule,
@@ -19,6 +19,18 @@ from chaos_pilot.remediation.executors import (
 )
 from chaos_pilot.scenarios.bad_deployment import BadDeploymentScenario
 from chaos_pilot.scenarios.config_change import ConfigChangeScenario
+
+class CleanupUnverified(Exception):
+    """New starts are refused: the last incident's cleanup could not be verified."""
+
+
+class AcknowledgeRefused(Exception):
+    """The acknowledge call does not apply to that incident."""
+
+    def __init__(self, message: str, status: int = 409):
+        super().__init__(message)
+        self.status = status  # HTTP status the API should use
+
 
 DEFAULT_CLUSTER_NAME = "chaos-pilot-cluster"
 DEFAULT_SERVICE_NAME = "chaos-pilot-service"
@@ -45,6 +57,7 @@ class ChaosEngine:
         pipeline: Pipeline | None = None,
         scenario_factories: dict | None = None,
         gate=None,
+        policy: PolicyEngine | None = None,
     ):
         # The env gate unless the demo engine passes its own.
         self._experiments_enabled = gate or experiments_enabled
@@ -59,15 +72,16 @@ class ChaosEngine:
             service_name=self.service
         )
         self.store = IncidentStore()
+        policy = policy or PolicyEngine()
         executors = [RollbackToPreviousRevision(), RestoreSecurityGroupRule()]
         self.pipeline = pipeline or Pipeline(
             store=self.store,
             investigator=build_investigator([e.action for e in executors]),
-            policy=PolicyEngine(),
+            policy=policy,
             remediation=RemediationEngine(
                 executors=executors,
-                # The policy's allow-list is the only allow-list.
-                allowed_actions=DEFAULT_RULES,
+                # The policy instance's allow-list is the only allow-list.
+                allowed_actions=policy.rules,
             ),
             experiments_enabled=self._experiments_enabled,
             kill_switch=KillSwitch(),
@@ -115,6 +129,48 @@ class ChaosEngine:
                 "Release it at POST /kill-switch/release to start experiments."
             )
 
+    def cleanup_gate(self) -> dict:
+        """Blocked while the most recent incident's cleanup is unverified and unacknowledged.
+        In memory only: a restart clears it (known MVP limitation)."""
+        incidents = self.store.list()
+        last = incidents[-1] if incidents else None
+        cleanup = last.cleanup if last else None
+        if (
+            last is None or cleanup is None or not cleanup.attempted or cleanup.verified
+            or last.cleanup_acknowledgement
+        ):
+            return {"blocked": False, "incident_id": None, "reason": None}
+        return {
+            "blocked": True,
+            "incident_id": last.id,
+            "reason": (
+                f"Cleanup of {last.id} could not be verified, so the test workload may still "
+                f"be faulted ({cleanup.verification_detail}). Check it, then acknowledge at "
+                f"POST /incidents/{last.id}/cleanup/acknowledge with a reason."
+            ),
+        }
+
+    def acknowledge_cleanup(self, incident_id: str, reason: str) -> dict:
+        incident = self.store.get(incident_id)
+        if incident is None:
+            raise AcknowledgeRefused("Incident not found", status=404)
+        reason = (reason or "").strip()
+        if not reason:
+            raise AcknowledgeRefused("A reason is required", status=422)
+        # Same lock as starts, so an acknowledge cannot interleave with one; never waits.
+        if not self._running.acquire(blocking=False):
+            raise AcknowledgeRefused("Another experiment is running; try again when it ends")
+        try:
+            cleanup = incident.cleanup
+            if cleanup is None or not cleanup.attempted or cleanup.verified:
+                raise AcknowledgeRefused("This incident has no unverified cleanup")
+            if incident.cleanup_acknowledgement:
+                raise AcknowledgeRefused("Cleanup was already acknowledged")
+            incident.acknowledge_cleanup(reason)
+        finally:
+            self._running.release()
+        return self.cleanup_gate()
+
     def get_status(self):
         return {
             "platform": "Chaos-Pilot",
@@ -149,6 +205,10 @@ class ChaosEngine:
             raise ExperimentNotAllowed("Another experiment is already running")
 
         try:
+            # Checked while holding the run lock, so two simultaneous starts cannot both pass.
+            gate = self.cleanup_gate()
+            if gate["blocked"]:
+                raise CleanupUnverified(gate["reason"])
             scenario = factory()
             incident = self.pipeline.start(scenario)
         except Exception:

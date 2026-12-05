@@ -11,6 +11,7 @@ from chaos_pilot.incidents.models import (
 )
 from chaos_pilot.incidents.store import IncidentStore
 from chaos_pilot.investigator.base import Investigator
+from chaos_pilot.notify import LogNotifier, Notifier, build_notification
 from chaos_pilot.policy.engine import PolicyEngine
 from chaos_pilot.remediation.engine import RemediationEngine, RemediationRefused
 from chaos_pilot.scenarios.base import Scenario
@@ -33,6 +34,7 @@ class Pipeline:
         experiments_enabled,
         approval_timeout: float = 900,
         kill_switch: KillSwitch | None = None,
+        notifier: Notifier | None = None,
     ):
         self.store = store
         self.investigator = investigator
@@ -42,6 +44,7 @@ class Pipeline:
         self.approval_timeout = approval_timeout
         self._approvals: dict[str, threading.Event] = {}
         self._approved: dict[str, bool] = {}
+        self.notifier = notifier or LogNotifier()
         self.kill_switch = kill_switch or KillSwitch()
         self.kill_switch.on_engage(self._wake_approvals)
         self._guards: dict[str, RunGuard] = {}
@@ -80,7 +83,20 @@ class Pipeline:
                 incident.fail(f"{type(error).__name__}: {error}")
         finally:
             self._cleanup(incident, scenario)
+            self._notify(incident)
         return incident
+
+    def _notify(self, incident: Incident):
+        """NOTIFY: once per finished incident. A notifier failure is recorded, never fatal."""
+        if incident.state not in TERMINAL_STATES:
+            return
+        try:
+            self.notifier.notify(build_notification(incident))
+        except Exception as error:
+            logger.exception("Incident %s: notification failed", incident.id)
+            incident.add_note(f"Notification failed: {type(error).__name__}: {error}")
+        else:
+            incident.add_note(f"Notification sent: {incident.state.value}")
 
     @staticmethod
     def _abort_note(incident: Incident, abort: Aborted) -> str:
@@ -201,6 +217,10 @@ class Pipeline:
         if not result.succeeded:
             incident.fail(f"Remediation failed: {result.error}")
             return
+        # Lets a scenario skip a cleanup step the executor has already done.
+        on_remediated = getattr(scenario, "note_remediation", None)
+        if on_remediated is not None:
+            on_remediated(result.action)
         incident.remediation = result.detail
 
         guard.checkpoint("before verification")

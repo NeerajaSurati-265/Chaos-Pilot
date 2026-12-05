@@ -1,7 +1,7 @@
 # Chaos-Pilot: Progress
 
-Last updated: 2026-11-01. Sources: `decisions.txt`, `projectcontext.md`, git history.
-Tests: **290 passing** (mocked AWS only).
+Last updated: 2026-11-10. Sources: `decisions.txt`, `projectcontext.md`, git history.
+Tests: **322 passing** (mocked AWS only).
 
 ## Workflow status
 
@@ -16,7 +16,7 @@ Tests: **290 passing** (mocked AWS only).
 | Approval | Done: human approve/reject with timeout |
 | Remediation engine | Done: executors, preconditions, structured SUCCEEDED/FAILED results |
 | Verify | Done: real recovery signals, not API success |
-| Notify | **Not built** |
+| Notify | Done: log + timeline entry once per terminal state; SNS later |
 | Dashboard | C1 and C2 done (incl. analytics page, demo mode); JS syntax-checked with node but never run in a browser |
 
 ## Done and committed
@@ -109,6 +109,22 @@ Tests: **290 passing** (mocked AWS only).
 - Dashboard and kill-switch endpoints are unauthenticated: run uvicorn on 127.0.0.1 only, never
   `--host 0.0.0.0`.
 
+## Pipeline gaps closed (done, not yet committed)
+
+- NOTIFY: `chaos_pilot/notify/` (`Notifier` protocol, `LogNotifier`). Called once when an incident
+  is terminal (RESOLVED, FAILED, REJECTED, ESCALATED, ABORTED), after cleanup. One log line + one
+  timeline entry. A notifier error is recorded on the timeline and never changes the state. No
+  SNS/email/external calls; SNS can be added as another `Notifier`.
+- Escalation hand-off: ESCALATED notifications are marked `needs_human_attention` and carry the
+  policy reason and the evidence. No new states.
+- Cleanup gate (7a): new starts get HTTP 409 while the most recent incident's cleanup is
+  unverified, until `POST /incidents/{id}/cleanup/acknowledge?reason=...`. The check runs under the
+  same lock as `_running`. Dashboard banner + Acknowledge button. In memory only: a restart clears it.
+- `allowed_actions` is built from the policy instance's rules (`ChaosEngine(policy=...)`).
+- Config Change cleanup skips the re-add only after `RestoreSecurityGroupRule` succeeded in this
+  incident (`note_remediation` hook); otherwise unchanged (re-add, tolerate Duplicate).
+- The last timeline entry is now "Notification sent"; tests that read the last entry were updated.
+
 ## Scenarios
 
 - Bad Deployment: done
@@ -118,16 +134,12 @@ Tests: **290 passing** (mocked AWS only).
 
 ## Next / known gaps
 
-- NOTIFY step.
-- 7a: refuse new starts while the last cleanup is unverified (needs an explicit acknowledge).
 - Dashboard JS has never run in a browser (it is only syntax-checked with node and string-checked in tests).
-- Escalation hand-off: ESCALATED only logs and records a timeline entry.
+- Notifications go to the log only; a real destination (SNS/email) is not built.
 - LLM investigator tested with a stubbed client only; not run against the real API.
-- `allowed_actions` is built from `DEFAULT_RULES`, not the policy instance's rules.
 - No Terraform IAM role for the remediation permissions.
-- Cleanup after Config Change remediation makes one redundant, tolerated AWS call.
 
 ## Open questions
 
-- What should NOTIFY send, and where?
+- Where should a real notification go (SNS topic, email)?
 - Keep Cascading Failure or replace it with Dependency Failure?

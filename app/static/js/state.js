@@ -75,6 +75,7 @@ export function startBlocker() {
   if (!c) return "Waiting for the API…";
   if (!c.experiments_enabled) return "Experiments disabled: set CHAOS_PILOT_EXPERIMENTS_ENABLED=true and restart the app";
   if (c.kill_switch.engaged) return "Kill switch engaged: release it to start experiments";
+  if (c.cleanup_gate && c.cleanup_gate.blocked) return "Blocked: the last cleanup is unverified. Acknowledge it first";
   if (c.busy) return "An experiment is already running";
   return "";
 }
