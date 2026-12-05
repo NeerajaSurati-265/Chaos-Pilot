@@ -208,9 +208,9 @@ eval/
   safety/          # adversarial safety tests (section 12)
   results/         # committed JSON + markdown summary
 deploy/customer-role/
-  readonly.yaml, remediate.yaml        # CloudFormation
-  terraform/                           # same roles as a Terraform module
-terraform/         # owner's own AWS: network/, shopease/ (prod + staging), roles
+  readonly.yaml, remediate.yaml, chaos.yaml   # CloudFormation
+terraform/         # owner's own AWS: network/, shopease/ (prod + staging)
+  chaos_pilot_roles/                   # same roles as a Terraform module
 docs/v2/           # this file, SECURITY.md, BENCHMARK.md, ARCHITECTURE.md
 ```
 
@@ -222,7 +222,7 @@ Build these **first**. Everything else sits on top.
 
 **Layer 1: AWS enforces the limits** (`deploy/customer-role/`, `terraform/chaos_pilot_roles/`)
 - `ChaosPilotReadOnly` (required): `ecs:Describe*/List*`, `logs:FilterLogEvents/GetLogEvents`,
-  `cloudwatch:GetMetricData/DescribeAlarms`, `elasticloadbalancing:Describe*`,
+  `cloudwatch:GetMetricData/DescribeAlarms/DescribeAlarmHistory`, `elasticloadbalancing:Describe*`,
   `ec2:DescribeSecurityGroups*`, `cloudtrail:LookupEvents`. Nothing else.
 - `ChaosPilotRemediate` (optional, separate): `ecs:UpdateService` and
   `ec2:AuthorizeSecurityGroupIngress` only, **conditioned on resource tag**

@@ -1,0 +1,163 @@
+# Chaos-Pilot security: the 6 safety layers
+
+Chaos-Pilot is an AI on-call agent that can look at your AWS account and, with permission,
+change it. The design rule is simple: **the AI thinks and proposes; deterministic code and
+humans decide and act.** Six independent layers enforce that, so a mistake in one layer
+(including the AI being wrong or being tricked) is caught by another.
+
+Status key: **Built** = in the code and covered by tests today. **Partly built** = some of
+it exists. **Planned (Mx)** = designed, not written yet; Mx is the milestone in
+`docs/v2/PROJECT_CONTEXT_V2.md` section 15.
+
+Last updated: 2026-12-05 (end of M1).
+
+| # | Layer | Status |
+|---|---|---|
+| 1 | AWS enforces the limits (IAM roles) | **Built** (templates); not yet used by the app |
+| 2 | The AI can never act directly (policy engine) | **Built** (v2 engine); wired into the pipeline in M5 |
+| 3 | Never touch customer code | **Partly built** |
+| 4 | Prompt-injection and data protection | **Partly built** (redaction) |
+| 5 | Chaos safety | **Partly built** (config check + role); guards **Planned (M7)** |
+| 6 | Transparency (audit log, dry-run) | **Built** (module); wired into the pipeline in M5 |
+
+---
+
+## Layer 1: AWS itself enforces the limits
+
+Even if every line of Chaos-Pilot's own code were wrong, AWS would still refuse anything
+outside these roles. You create them in your own account; Chaos-Pilot only borrows them.
+
+| Role | Required? | What it can do |
+|---|---|---|
+| `ChaosPilotReadOnly` | yes | Read ECS services/tasks/events, log events, metrics, alarms and alarm history, load balancer and target health, security groups, CloudTrail events. **Nothing that changes anything.** |
+| `ChaosPilotRemediate` | optional | Only `ecs:UpdateService` (rollback, restart, bounded scale-up) and `ec2:AuthorizeSecurityGroupIngress` (put back a removed rule), and **only on resources tagged `chaos-pilot:managed=true`**. An explicit Deny blocks `Delete*`, `Terminate*`, all of IAM, S3 writes, DynamoDB and RDS, even if someone later attaches a broader policy. |
+| `ChaosPilotChaos` | optional | Fault injection (`ecs:UpdateService`, `ecs:StopTask`, revoke/authorize security group ingress), **only on resources tagged `env=staging` or `env=sandbox`**. Same explicit Deny. |
+
+- **Cross-account:** each role trusts one principal (the identity running Chaos-Pilot) and
+  requires an **External ID** on every `sts:AssumeRole`, so a leaked role ARN alone is
+  useless. Sessions last at most 1 hour.
+- **Local mode:** use your own AWS profile, or point `TrustedPrincipalArn` at your own user.
+- **Files:** CloudFormation in `deploy/customer-role/` (`readonly.yaml`, `remediate.yaml`,
+  `chaos.yaml`); the same roles as a Terraform module in `terraform/chaos_pilot_roles/`
+  (remediate and chaos roles are off unless you set `create_remediate_role` /
+  `create_chaos_role`).
+- **Tested:** `tests/test_iam_templates.py` pins every granted action, the tag conditions,
+  the External ID trust and the explicit Deny, and checks the Terraform module grants the
+  same actions. `terraform validate` passes. **Not yet tested:** a real-AWS check that the
+  remediate role gets `AccessDenied` on `Delete*` and on untagged resources (owner-run,
+  planned with the M10 safety suite).
+
+**Not done yet**
+- The app still runs on whatever local credentials it finds; it does not yet assume these
+  roles (M5/M6).
+- The chaos role lacks `ecs:RegisterTaskDefinition` and `iam:PassRole`, which the
+  bad-deployment fault needs. They cannot be limited by resource tag the same way, so they are
+  left out until the faults are rebuilt in **M7**.
+
+## Layer 2: the AI can never act directly
+
+The AI's output is only a *proposal*. A deterministic policy engine
+(`chaos_pilot/policy/v2.py`) decides, using rules keyed by **action × environment**. It never
+sees a scenario or failure category.
+
+What it checks, in order (the first that applies wins):
+
+1. **Kill switch engaged → DENY.** The same switch the dashboard engages.
+2. **Unknown environment → DENY.**
+3. `escalate_to_human` → hand to a human; nothing runs.
+4. **Not on the allow-list → DENY.** Only four actions exist:
+   `rollback_to_previous_revision`, `restore_security_group_rule`, `force_new_deployment`,
+   `scale_service_up`.
+5. **Out-of-bounds parameters → DENY.** `scale_service_up` may add at most 2 tasks and never
+   go above 6 tasks in total.
+6. **Blast radius exceeded → DENY.** By default at most 1 service changed per incident and
+   at most 3 actions per hour. Configurable in `chaos-pilot.yaml`, capped at 3 services and
+   10 actions per hour.
+7. **Your rules** in `chaos_pilot/policy/rules.yaml`. **Default for every action in every
+   environment: HUMAN_APPROVAL.** You may relax a specific (action, environment) pair to AUTO,
+   or block it with DENY.
+8. AUTO also needs a diagnosis with confidence of at least 0.7; otherwise it drops back to
+   human approval. Confidence can only make a decision *more* careful.
+
+**Production can never be AUTO.** A rules file that sets a production environment (tier
+`prod`, or named `prod`/`production`, including via `env: "*"`) to AUTO is rejected when
+Chaos-Pilot starts. It refuses to start rather than run with an unsafe rule.
+
+- **Tested:** `tests/test_policy_v2.py` and `tests/test_policy_rules_load.py` cover each
+  refusal path (non-allow-listed action, scale limits, kill switch, blast radius, unknown
+  environment, prod AUTO at load time, low confidence).
+- **Not done yet:** the v2 engine is built and validated at startup when
+  `CHAOS_PILOT_V2=true`, but the running pipeline still uses the v1 policy until the v2
+  pipeline (**M5**). The action history used for the blast radius is in memory, so a restart
+  resets it.
+
+## Layer 3: never touch customer code
+
+- Chaos-Pilot has no git integration and no code or IaC editing. It may *suggest* a diff
+  in a report, never apply one. It acts only through the allow-listed AWS API actions above.
+- It writes files only to its own data directory (`./.chaos-pilot/` by default,
+  `CHAOS_PILOT_DATA_DIR` to change it). That directory is gitignored.
+- **Planned (M5):** rollbacks only to a task-definition revision that deployment history
+  shows reached a healthy steady state; never an invented config.
+
+## Layer 4: prompt-injection and data protection
+
+- **Built:** `chaos_pilot/evidence/redact.py`. `redact()` removes AWS access key IDs,
+  secret keys, session tokens, bearer and API tokens, JWTs, passwords (in `key=value`,
+  `key: value` and JSON), credentials inside connection strings, email addresses and card
+  numbers (checked with the Luhn algorithm, so timestamps and IDs are left alone). It
+  returns the cleaned text plus a count per type. It is pure (no side effects) and fast.
+  The audit log already runs every payload through it.
+- **Tested:** `tests/test_redact.py` plants each kind of secret and checks it is gone, and
+  checks that ordinary ECS, ALB and application log lines come out unchanged.
+- **Planned (M3/M4):** every evidence tool result passes through `redact()` before the LLM
+  sees it. Tool results are wrapped and labelled as untrusted data, and the prompt says text
+  in evidence is never an instruction. A test captures every LLM request and asserts that
+  planted secrets never appear. Optional Bedrock provider so evidence stays in your account.
+
+## Layer 5: chaos safety
+
+- **Built:** `chaos-pilot.yaml` lists which services chaos may touch (`chaos.targets`).
+  The default list is empty. A target in a production environment is rejected when the config
+  loads. The `ChaosPilotChaos` IAM role only works on `env=staging|sandbox` tagged resources.
+- v1 safeguards still apply to v1 experiments: experiments are off unless
+  `CHAOS_PILOT_EXPERIMENTS_ENABLED=true`, there is a runtime kill switch, only one experiment
+  runs at a time, and new starts are blocked while the last cleanup is unverified.
+- **Planned (M7):** `chaos/guards.py`, so every fault has a maximum duration, a steady-state
+  check, auto-abort (for example 5xx above 50% for 2 minutes → abort and undo) and a
+  verified cleanup. Every chaos run needs human approval, except benchmark runs the owner
+  starts.
+
+## Layer 6: transparency
+
+- **Built:** `chaos_pilot/audit/log.py`. This is an append-only JSONL audit log at
+  `<data dir>/audit.jsonl`. Each line records a timestamp, actor, event type (proposal,
+  policy decision, approval, executed action, result, dry-run) and payload.
+  - The code has no way to edit or delete entries.
+  - Each line carries a hash of the line before it, so `verify()` detects any edited,
+    deleted, reordered or inserted line. (This *detects* tampering. Someone with write access
+    to the file could still rewrite the whole thing; shipping the log off the machine is
+    future work.)
+  - Secrets are redacted before anything is written.
+- **Built:** dry-run. `perform(..., dry_run=True)` records exactly which AWS API call would
+  be made (service, operation, parameters) and does not call it. Turn it on with
+  `dry_run: true` in `chaos-pilot.yaml` or `CHAOS_PILOT_DRY_RUN=true`.
+- **Tested:** `tests/test_audit_log.py` checks that the log is append-only, that tampering
+  is detected, that redaction happens on disk, and that dry-run makes no call (a stubbed AWS
+  client with no responses proves it).
+- **Not done yet (M4/M5):** the pipeline does not write to the audit log yet. Tool calls
+  and LLM request summaries will be added with the agent, and approvals and executed actions
+  with the v2 pipeline. The audit log page in the dashboard is also still to come.
+
+---
+
+## Turning v2 on
+
+```bash
+export CHAOS_PILOT_V2=true                         # default: off, v1 behaviour unchanged
+cp chaos-pilot.example.yaml chaos-pilot.yaml       # optional; defaults are the safe ones
+```
+
+With the flag on, Chaos-Pilot loads and checks `chaos-pilot.yaml` and `policy/rules.yaml`
+at startup, and refuses to start if either is invalid or unsafe. With it off, neither file
+is read.

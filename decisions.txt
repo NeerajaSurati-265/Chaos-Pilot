@@ -3,7 +3,7 @@ Running log of changes and design decisions. Plain text, lines under 100 charact
 Rule: every code change or design decision adds an entry here in the same change.
 Sources: README.md, git history, and the code in chaos_pilot/, app/ and tests/.
 Anything not backed by those is marked "source: project owner" or listed under OPEN QUESTIONS.
-Last updated: 2026-11-10
+Last updated: 2026-12-05
 
 
 1. FROZEN MVP DECISIONS
@@ -47,6 +47,91 @@ D7  Scope guard: no databases, queues, multi-account support or extra integratio
 ------------------------------------------------------------------------------------------------
 Format: date | commit | component
         What / Why / Files
+
+2026-12-05 | uncommitted | v2 M0 + M1: feature flag, config, safety foundation
+  What:  M0. CHAOS_PILOT_V2 flag (default off) and chaos_pilot/core/config.py: optional
+         chaos-pilot.yaml (environments + tier, chaos.targets, blast_radius, policy_rules,
+         data_dir, dry_run), safe defaults when the file is missing, ConfigError when it is
+         present but invalid (bad YAML, unknown key, wrong type, out-of-range value). A falsy
+         value of the wrong type (chaos: [], blast_radius: 0) is an error, not a default.
+         chaos-pilot.example.yaml documents every key. PyYAML pinned (6.0.3, already installed
+         via uvicorn[standard]).
+         ChaosEngine hook (core/engine.py): after the pipeline is built,
+         self.v2 = build_v2_safety(kill_switch=self.kill_switch) if v2_enabled() else None.
+         With the flag on it loads and validates config + rules and builds V2Safety(config,
+         policy, history, audit); an invalid or unsafe file raises at ChaosEngine() (app's
+         first get_engine()). With it off nothing v2 is imported or read. The v1 pipeline,
+         policy= argument, allowed_actions=policy.rules, cleanup gate, notifier and
+         get_status() are unchanged in both states.
+         M1.1 Policy v2 (chaos_pilot/policy/v2.py, policy/rules.yaml): PolicyEngine.decide(
+         action: ProposedAction, target: Target, env, diagnosis). Order: kill switch engaged ->
+         DENY; unknown env -> DENY; escalate_to_human -> ESCALATE; not one of the 4 allow-listed
+         actions (rollback_to_previous_revision, restore_security_group_rule,
+         force_new_deployment, scale_service_up) -> DENY; scale_service_up increase outside
+         1..2 or result above 6 or bad params -> DENY; blast radius (another service already
+         changed by this incident at the limit, or the hourly action limit reached) -> DENY;
+         (action, env) rule from rules.yaml, default HUMAN_APPROVAL; AUTO without diagnosis or
+         below 0.7 confidence -> HUMAN_APPROVAL. No scenario names anywhere (test-enforced).
+         load_rules() refuses AUTO for any prod env (tier prod, or named prod/production,
+         including env "*"), unknown actions/envs, duplicates, and scale limits above +2/6
+         (they can only be tightened). decide() also downgrades a hand-built prod AUTO to
+         HUMAN_APPROVAL. ActionHistory (in memory, injectable clock) feeds the blast radius;
+         record_executed() is called only by tests until M5. v1 policy/engine.py unchanged.
+         M1.2 Audit log (chaos_pilot/audit/log.py): append-only JSONL at
+         <data_dir>/audit.jsonl; {seq, ts, actor, event_type, payload, prev_hash, hash}.
+         Opened in append mode per write under a lock; no update/delete API; sha256 chain so
+         verify() detects edited, deleted, reordered or inserted lines; payloads redacted
+         before writing; file created lazily on the first record. perform(audit, PlannedCall,
+         invoke, dry_run=...) records action_dry_run and never calls invoke, or records
+         action_executed then action_result (errors recorded and re-raised).
+         M1.3 Redaction (chaos_pilot/evidence/redact.py): redact(text) -> RedactionResult(text,
+         counts per type); redact_value() for nested structures. Types: connection_string
+         (userinfo only, host kept), jwt, bearer_token, api_token (known prefixes),
+         aws_access_key_id, aws_session_token, aws_secret_key, password (key=value, key: value,
+         JSON), email, card_number (IIN prefix + length + Luhn). Pure, regexes compiled once.
+         M1.4 IAM: deploy/customer-role/{readonly,remediate,chaos}.yaml (CloudFormation) and
+         terraform/chaos_pilot_roles/ (same roles; remediate/chaos behind create_* flags,
+         default false; not called from root terraform/). Trust: one principal +
+         sts:ExternalId, 1 h sessions. ReadOnly: the PROJECT_CONTEXT_V2 section 7 list plus
+         cloudwatch:DescribeAlarmHistory. Remediate: ecs:UpdateService and
+         ec2:AuthorizeSecurityGroupIngress only, each conditioned on
+         aws:ResourceTag/chaos-pilot:managed=true. Chaos: ecs:UpdateService, ecs:StopTask,
+         ec2:Revoke/AuthorizeSecurityGroupIngress conditioned on aws:ResourceTag/env in
+         {staging, sandbox}. Remediate and chaos carry an explicit Deny (ecs/ec2/elb/logs/
+         cloudwatch Delete*, ecs:DeregisterTaskDefinition, ec2:Terminate*, iam:*, s3:Put*,
+         s3:Delete*, dynamodb:*, rds:*). Explicit service prefixes are used instead of
+         "*:Delete*" because a wildcard service prefix may not be accepted by IAM.
+         M1.5 docs/v2/SECURITY.md: the 6 layers, each marked Built / Partly built / Planned.
+         PROJECT_CONTEXT_V2.md: section 7 read-only list gains DescribeAlarmHistory; section 6
+         layout points the Terraform roles at terraform/chaos_pilot_roles/.
+  Why:   PROJECT_CONTEXT_V2 section 7: safety layers come before any agent code. Keeping v2
+         beside v1 behind a flag keeps the v1 pipeline and its tests unchanged until the v2
+         pipeline (M5). The hook sits after the pipeline so the v2 policy shares the one kill
+         switch, even when a test injects its own pipeline. Fail-closed loading (refuse to
+         start) is safer than running with a silently defaulted or unsafe rule.
+  Owner decisions (source: project owner, 2026-12-05): flag only builds/validates
+         ChaosEngine.v2 in M1; data dir ./.chaos-pilot/ (CHAOS_PILOT_DATA_DIR overrides);
+         chaos role without ecs:RegisterTaskDefinition and iam:PassRole until M7;
+         DescribeAlarmHistory added to the read-only role; Terraform roles in
+         terraform/chaos_pilot_roles/; blast radius configurable but capped
+         (max_services_per_incident 1..3, max_actions_per_hour 1..10).
+  Limits: v2 policy and audit log are not used by the running pipeline yet (M5). The app
+         does not assume the IAM roles yet (local credentials). ActionHistory and the kill
+         switch are in memory. The audit hash chain detects tampering but cannot stop a full
+         rewrite by someone with file access. Real-AWS IAM denial tests are owner-run, later.
+         terraform init -backend=false was run in terraform/chaos_pilot_roles/ (validate needs
+         it); .terraform.lock.hcl is left for the owner to commit.
+  Files: chaos_pilot/core/config.py (new), chaos_pilot/policy/v2.py (new),
+         chaos_pilot/policy/rules.yaml (new), chaos_pilot/audit/__init__.py, log.py (new),
+         chaos_pilot/evidence/__init__.py, redact.py (new), chaos-pilot.example.yaml (new),
+         deploy/customer-role/readonly.yaml, remediate.yaml, chaos.yaml (new),
+         terraform/chaos_pilot_roles/versions.tf, variables.tf, main.tf, outputs.tf (new),
+         docs/v2/SECURITY.md (new), chaos_pilot/core/engine.py, tests/conftest.py (unsets
+         the v2 env vars), .gitignore (.chaos-pilot/, chaos-pilot.yaml), requirements.txt,
+         docs/v2/PROJECT_CONTEXT_V2.md, decisions.txt, progress.md.
+  Tests: 228 new in 7 files (test_config_v2 44, test_policy_v2 61, test_policy_rules_load
+         26, test_audit_log 14, test_redact 43, test_iam_templates 12, test_v2_flag 28);
+         full suite 552 passed (was 324). terraform fmt -check + validate clean on the module.
 
 2026-11-10 | uncommitted | Pipeline gaps: NOTIFY, escalation hand-off, cleanup gate, 2 fixes
   What:  1. NOTIFY. New chaos_pilot/notify/ (Notification, Notifier protocol, LogNotifier).
@@ -708,7 +793,14 @@ Format: date | commit | component
 
   - Remediation runs on whatever AWS credentials the process has. IAM needed: ecs:UpdateService,
     ecs:DescribeTaskDefinition, ecs:DescribeServices, ec2:AuthorizeSecurityGroupIngress,
-    ec2:DescribeSecurityGroups. No Terraform defines this role yet.
+    ec2:DescribeSecurityGroups. Role templates now exist (2026-12-05: deploy/customer-role/,
+    terraform/chaos_pilot_roles/) but the app does not assume them yet (v2 M5/M6). Executors
+    read with Describe* calls, which live in the read-only role, not the remediate role.
+  - v2 (2026-12-05): v2 policy and audit log are built behind CHAOS_PILOT_V2 but not used by
+    the pipeline until M5; remediation must call ActionHistory.record_executed() and
+    audit.perform() then.
+  - v2 M7: the chaos role lacks ecs:RegisterTaskDefinition and iam:PassRole (needed by the
+    bad-deployment fault); add them with a scoped condition when chaos/faults/ is built.
   - (Fixed 2026-11-01: all boto3 clients now come from chaos_pilot/core/aws.py with explicit
     timeouts and retries; see the change log.)
 
