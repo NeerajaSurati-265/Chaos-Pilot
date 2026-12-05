@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Chaos-Pilot remediate role (optional, separate from read-only). Allows only
+  ecs:UpdateService and ec2:AuthorizeSecurityGroupIngress, and only on resources tagged
+  chaos-pilot:managed=true. No Delete*, no IAM, no data stores. Every use still needs a
+  policy decision and (by default) human approval inside Chaos-Pilot.
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: ARN of the principal that runs Chaos-Pilot.
+    AllowedPattern: "arn:aws[a-zA-Z-]*:iam::[0-9]{12}:.+"
+  ExternalId:
+    Type: String
+    NoEcho: true
+    MinLength: 2
+    MaxLength: 1224
+    AllowedPattern: "[\\w+=,.@:/-]+"
+    Description: Per-customer secret shared with Chaos-Pilot; required on every AssumeRole.
+  RoleName:
+    Type: String
+    Default: ChaosPilotRemediate
+
+Resources:
+  ChaosPilotRemediateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Chaos-Pilot remediation role (tag-scoped)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TrustChaosPilotWithExternalId
+            Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: ChaosPilotRemediate
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # rollback_to_previous_revision, force_new_deployment, scale_service_up
+              - Sid: UpdateManagedEcsServices
+                Effect: Allow
+                Action: ecs:UpdateService
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/chaos-pilot:managed: "true"
+              # restore_security_group_rule
+              - Sid: RestoreRulesOnManagedSecurityGroups
+                Effect: Allow
+                Action: ec2:AuthorizeSecurityGroupIngress
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/chaos-pilot:managed: "true"
+              # Belt and braces: holds even if someone attaches a broader policy later.
+              - Sid: NeverDestructiveIamOrData
+                Effect: Deny
+                Action:
+                  - ecs:Delete*
+                  - ecs:DeregisterTaskDefinition
+                  - ec2:Delete*
+                  - ec2:Terminate*
+                  - elasticloadbalancing:Delete*
+                  - logs:Delete*
+                  - cloudwatch:Delete*
+                  - iam:*
+                  - s3:Put*
+                  - s3:Delete*
+                  - dynamodb:*
+                  - rds:*
+                Resource: "*"
+      Tags:
+        - Key: chaos-pilot:role
+          Value: remediate
+
+Outputs:
+  RoleArn:
+    Description: Give this ARN and the External ID to Chaos-Pilot.
+    Value: !GetAtt ChaosPilotRemediateRole.Arn

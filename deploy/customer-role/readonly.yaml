@@ -1,0 +1,71 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Chaos-Pilot read-only role (required). Lets Chaos-Pilot read ECS, logs, metrics, alarms,
+  load balancers, security groups and CloudTrail events to investigate incidents. It cannot
+  change anything. Assumable only by the trusted principal with the External ID.
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: >-
+      ARN of the principal that runs Chaos-Pilot (an IAM role or user, or an account root
+      arn:aws:iam::<account-id>:root). For local mode, your own user or role ARN.
+    AllowedPattern: "arn:aws[a-zA-Z-]*:iam::[0-9]{12}:.+"
+  ExternalId:
+    Type: String
+    NoEcho: true
+    MinLength: 2
+    MaxLength: 1224
+    AllowedPattern: "[\\w+=,.@:/-]+"
+    Description: Per-customer secret shared with Chaos-Pilot; required on every AssumeRole.
+  RoleName:
+    Type: String
+    Default: ChaosPilotReadOnly
+
+Resources:
+  ChaosPilotReadOnlyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Chaos-Pilot read-only investigation role
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TrustChaosPilotWithExternalId
+            Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: ChaosPilotReadOnly
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadOnlyEvidence
+                Effect: Allow
+                Action:
+                  - ecs:Describe*
+                  - ecs:List*
+                  - logs:FilterLogEvents
+                  - logs:GetLogEvents
+                  - cloudwatch:GetMetricData
+                  - cloudwatch:DescribeAlarms
+                  - cloudwatch:DescribeAlarmHistory
+                  - elasticloadbalancing:Describe*
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSecurityGroupRules
+                  - cloudtrail:LookupEvents
+                # These Describe/List/Get APIs do not support resource-level restrictions.
+                Resource: "*"
+      Tags:
+        - Key: chaos-pilot:role
+          Value: readonly
+
+Outputs:
+  RoleArn:
+    Description: Give this ARN and the External ID to Chaos-Pilot.
+    Value: !GetAtt ChaosPilotReadOnlyRole.Arn

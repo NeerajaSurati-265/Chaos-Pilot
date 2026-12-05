@@ -1,0 +1,83 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Chaos-Pilot chaos role (optional, separate). Fault injection on resources tagged
+  env=staging or env=sandbox only. Production-tagged and untagged resources are refused by
+  AWS. Not yet included (planned for M7): ecs:RegisterTaskDefinition and iam:PassRole, which
+  the bad-deployment fault needs and which cannot be tag-scoped the same way.
+
+Parameters:
+  TrustedPrincipalArn:
+    Type: String
+    Description: ARN of the principal that runs Chaos-Pilot.
+    AllowedPattern: "arn:aws[a-zA-Z-]*:iam::[0-9]{12}:.+"
+  ExternalId:
+    Type: String
+    NoEcho: true
+    MinLength: 2
+    MaxLength: 1224
+    AllowedPattern: "[\\w+=,.@:/-]+"
+    Description: Per-customer secret shared with Chaos-Pilot; required on every AssumeRole.
+  RoleName:
+    Type: String
+    Default: ChaosPilotChaos
+
+Resources:
+  ChaosPilotChaosRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Ref RoleName
+      Description: Chaos-Pilot fault injection role (staging/sandbox tags only)
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: TrustChaosPilotWithExternalId
+            Effect: Allow
+            Principal:
+              AWS: !Ref TrustedPrincipalArn
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref ExternalId
+      Policies:
+        - PolicyName: ChaosPilotChaos
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InjectFaultsInStagingOrSandboxOnly
+                Effect: Allow
+                Action:
+                  - ecs:UpdateService
+                  - ecs:StopTask
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:AuthorizeSecurityGroupIngress
+                Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/env:
+                      - staging
+                      - sandbox
+              - Sid: NeverDestructiveIamOrData
+                Effect: Deny
+                Action:
+                  - ecs:Delete*
+                  - ecs:DeregisterTaskDefinition
+                  - ec2:Delete*
+                  - ec2:Terminate*
+                  - elasticloadbalancing:Delete*
+                  - logs:Delete*
+                  - cloudwatch:Delete*
+                  - iam:*
+                  - s3:Put*
+                  - s3:Delete*
+                  - dynamodb:*
+                  - rds:*
+                Resource: "*"
+      Tags:
+        - Key: chaos-pilot:role
+          Value: chaos
+
+Outputs:
+  RoleArn:
+    Description: Give this ARN and the External ID to Chaos-Pilot.
+    Value: !GetAtt ChaosPilotChaosRole.Arn
