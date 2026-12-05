@@ -1,6 +1,7 @@
 import os
 import threading
 
+from chaos_pilot.core.config import build_v2_safety, v2_enabled
 from chaos_pilot.core.killswitch import KillSwitch
 from chaos_pilot.core.pipeline import Pipeline
 from chaos_pilot.experiments.task_failure import (
@@ -88,6 +89,10 @@ class ChaosEngine:
         )
         self.store = self.pipeline.store
         self.kill_switch = self.pipeline.kill_switch
+        # v2 safety components (policy v2, audit log), built and validated only when
+        # CHAOS_PILOT_V2=true; a bad chaos-pilot.yaml or rules.yaml stops startup here.
+        # They share the pipeline's kill switch. The v1 pipeline above never uses them.
+        self.v2 = build_v2_safety(kill_switch=self.kill_switch) if v2_enabled() else None
         self.scenario_factories = scenario_factories or {
             "bad-deployment": self._bad_deployment,
             "config-change": self._config_change,

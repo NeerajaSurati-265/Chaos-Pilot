@@ -13,3 +13,6 @@ def fake_aws_environment(monkeypatch):
     monkeypatch.setenv("AWS_EC2_METADATA_DISABLED", "true")
     monkeypatch.setenv("AWS_CONFIG_FILE", "/nonexistent")
     monkeypatch.setenv("AWS_SHARED_CREDENTIALS_FILE", "/nonexistent")
+    # v2 settings from a developer's shell must not leak into tests (v1 runs with them unset).
+    for name in ("CHAOS_PILOT_V2", "CHAOS_PILOT_CONFIG", "CHAOS_PILOT_DATA_DIR", "CHAOS_PILOT_DRY_RUN"):
+        monkeypatch.delenv(name, raising=False)

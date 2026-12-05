@@ -1,0 +1,41 @@
+# Chaos-Pilot v2 configuration (example).
+#
+# Copy to chaos-pilot.yaml (gitignored) or point CHAOS_PILOT_CONFIG at your copy.
+# Read only when CHAOS_PILOT_V2=true. Every key is optional; the values below are the
+# defaults used when the file is missing. A file that is present but invalid (bad YAML,
+# unknown key, wrong type, value out of range) stops Chaos-Pilot from starting.
+
+# Environments Chaos-Pilot knows about. tier is one of: prod, staging, sandbox.
+# An environment with tier prod, or named prod/production, can never be set to AUTO in
+# policy rules and can never be a chaos target.
+environments:
+  prod:
+    tier: prod
+  staging:
+    tier: staging
+  sandbox:
+    tier: sandbox
+
+# Services chaos experiments may touch. Empty = chaos touches nothing.
+# Each target must be in a non-production environment.
+chaos:
+  targets: []
+  #  - env: staging
+  #    service: payments-api
+
+# Blast-radius limits enforced by the v2 policy engine.
+blast_radius:
+  max_services_per_incident: 1   # 1..3
+  max_actions_per_hour: 3        # 1..10
+
+# Policy rules file (relative to this file). Default: the packaged
+# chaos_pilot/policy/rules.yaml (every action needs human approval).
+# policy_rules: my-rules.yaml
+
+# Chaos-Pilot's own data directory (audit log). Relative to this file.
+# CHAOS_PILOT_DATA_DIR overrides it. Default: ./.chaos-pilot (gitignored).
+# data_dir: .chaos-pilot
+
+# Record infra-changing calls in the audit log without executing them.
+# CHAOS_PILOT_DRY_RUN=true|false overrides it.
+dry_run: false

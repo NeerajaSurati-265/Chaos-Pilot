@@ -18,6 +18,10 @@ __pycache__/
 *.tfvars
 *.tfplan
 
+# Chaos-Pilot's own data (audit log, etc.) and per-user config
+.chaos-pilot/
+chaos-pilot.yaml
+
 # IDE
 .vscode/
 .idea/
