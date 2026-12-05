@@ -1,3 +1,4 @@
+import threading
 import time
 
 import boto3
@@ -132,9 +133,12 @@ def test_seeder_never_releases_a_switch_the_user_engaged():
     engaged = []
     holder = {}
 
+    lock = threading.Lock()  # the seeder and the pipeline thread both call this sleep
+
     def user_hits_the_switch(seconds):
-        if not engaged:
-            engaged.append(holder["engine"].kill_switch.engage("user stop"))
+        with lock:
+            if not engaged:
+                engaged.append(holder["engine"].kill_switch.engage("user stop"))
 
     timings = DemoTimings(sleep=user_hits_the_switch, poll_interval=0.001)
     timings.ranges = {k: (0, 0) for k in timings.ranges}
