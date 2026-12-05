@@ -1,0 +1,34 @@
+# Chaos-Pilot v2 policy rules (customer-editable).
+#
+# Default for every allow-listed action in every environment: HUMAN_APPROVAL.
+# Add a rule only to change that for one (action, env) pair.
+#
+# Allow-listed actions (anything else is always DENY):
+#   rollback_to_previous_revision, restore_security_group_rule,
+#   force_new_deployment, scale_service_up
+# Decisions: AUTO, HUMAN_APPROVAL, DENY.
+# env: a name from chaos-pilot.yaml `environments`, or "*" for every environment.
+#
+# Refused at load time (Chaos-Pilot will not start):
+#   - AUTO for any production environment (tier prod, or named prod/production),
+#     including via env "*"
+#   - unknown actions or environments, duplicate rules
+#   - scale limits above the hard caps (max_increase 2, max_desired 6)
+version: 1
+
+rules: []
+#  Examples:
+#  - action: force_new_deployment
+#    env: staging
+#    decision: AUTO
+#  - action: scale_service_up
+#    env: sandbox
+#    decision: AUTO
+#  - action: restore_security_group_rule
+#    env: prod
+#    decision: DENY
+
+limits:
+  scale_service_up:
+    max_increase: 2   # tasks added per action; may be lowered, never raised above 2
+    max_desired: 6    # resulting desired count; may be lowered, never raised above 6
