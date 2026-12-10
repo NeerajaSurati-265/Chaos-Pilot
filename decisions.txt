@@ -48,6 +48,158 @@ D7  Scope guard: no databases, queues, multi-account support or extra integratio
 Format: date | commit | component
         What / Why / Files
 
+2026-12-11 | uncommitted | v2 M5 + M6b: pipeline v2, dashboard v2, real MCP backend - phase B
+  What:  Pipeline v2 from a plain-words problem to a verified fix, shared file kill switch,
+         approvals with no value, v2 incident store, recovery checks, two new executors,
+         dashboard v2 (/v2 + API), demo data for it, real MCP backend. Tests all mocked.
+  Decisions:
+  - Approvals carry NO value (owner requirement: no secret through the LLM). A changing
+    call opens a request bound to the whole planned call (sha256 binding, as in M6a); a
+    human approves it in the dashboard or approve_cli; the next identical call consumes it
+    atomically (consume_approved under flock). approval_token param removed from
+    apply_fix / run_regression_tests / run_chaos_experiment. M6a guard tests kept and
+    rewritten as binding/consumption tests (expiry, reuse, other incident/action, changed
+    plan, kill switch before/during, policy re-check, dry-run, cross-process race).
+  - Rejected request: reported once as status "rejected" (new ActionResult status), then
+    the next call opens a fresh request (mark_reported). Used request: "already applied"
+    for a fix; a fresh request for chaos/regression runs (a new run is a new decision).
+  - Fail closed (owner addition 1). approvals.json: once the file existed (marker file
+    approvals.created), missing/unreadable/corrupt -> ApprovalsUnavailable: nothing is
+    approved, consume_approved returns None, MCP refuses, dashboard 503, logged.
+    killswitch.json: same marker scheme; damaged -> reads ENGAGED (reason says why), logged;
+    only an explicit release writes a valid file again. A fresh data dir starts released
+    (the marker distinguishes "never existed" from "lost").
+  - FileKillSwitch: same interface as KillSwitch; state + engage_count in
+    <data_dir>/killswitch.json (atomic replace, flock); every read hits the file so an
+    engage in any process is seen at the next checkpoint; RunGuard's sticky engage works
+    across processes; waits poll (1 s). KillSwitch.wait() added so RunGuard.pause no longer
+    reaches into _event.
+  - v1 keeps its in-memory kill switch and v1 policy (M1 owner decision: v2 startup writes
+    nothing; test pins it). With v2 on, the dashboard's /kill-switch endpoints engage and
+    release both the v1 switch and the shared file switch; status shows both.
+  - v2 incident is a separate dataclass (incidents/v2.py: IncidentV2) instead of making the
+    v1 Incident's scenario optional: v1 fields, transitions and reports stay untouched.
+    REHEARSING added to IncidentState (v1 transitions do not use it). V2_TRANSITIONS:
+    PENDING>INVESTIGATING>POLICY_DECIDED>REHEARSING>AWAITING_APPROVAL|REMEDIATING>
+    VERIFYING>RESOLVED, with REJECTED/ESCALATED exits; fail/abort from any open state.
+    injection_id stored for M7, never passed to the agent (spy test).
+  - JsonIncidentStore: one 0600 JSON file per incident under <data_dir>/incidents/, atomic
+    write, flock; update() is read-modify-write under the lock; ids validated (no path
+    tricks). Shared by dashboard and MCP; survives restarts.
+  - Pipeline v2 (core/pipeline_v2.py; v1 pipeline untouched): kill-switch checkpoint
+    before every stage, one incident_stage audit event per stage (new EventType), the
+    agent gets only (problem + reporter-mentioned services, Scope). Planner escalation ->
+    ESCALATED; policy DENY -> REJECTED, ESCALATE -> ESCALATED; rehearsal is a recorded
+    placeholder (M8); dry-run records the planned call and ends ESCALATED; HUMAN_APPROVAL
+    -> AWAITING_APPROVAL with a request bound by fix_binding_for(), which equals the MCP
+    layer's fix_binding() of the real backend's FixPlan (tested), so there is one request
+    per fix whichever side opened the incident. Policy is re-checked before executing.
+    The AWAITING_APPROVAL->REMEDIATING claim happens under the store lock, so a consumed
+    approval executes once even with two callers. Remediation via the existing
+    RemediationEngine + perform() (action_executed/action_result audit). Postmortem
+    (template) and LogNotifier at every end state.
+  - Dashboard-origin runs: a daemon thread runs pipeline.run(); it polls the approvals
+    store every 5 s through RunGuard.pause (kill switch aborts the wait). approved ->
+    consume + execute; rejected -> REJECTED; expired -> FAILED; used elsewhere -> stop.
+    MCP-origin incidents stop at AWAITING_APPROVAL; MCP apply_fix executes them.
+  - Executors: ForceNewDeployment (service must be ACTIVE); ScaleServiceUp (bounds
+    re-checked against policy scale limits; refused if the live desiredCount is no longer
+    the one the plan and approval were based on). RemediationContext gains desired_count,
+    increase (additive). Clients come from core/aws.make_client with the scope's region.
+    Rollback context sets known_good_was_healthy only because the planner proved a steady
+    state (rule 17); restore sets known_good_rule_captured because the planner found the
+    exact revoked rule in CloudTrail.
+  - Recovery checks (verify/recovery.py) reuse the M3 tools through run_tool: running ==
+    desired and nothing pending, every target healthy, ALB target 5xx <= max_5xx. Must
+    hold for hold_seconds; gives up after timeout_seconds; a failed read is a failed check.
+    New optional chaos-pilot.yaml section verify: hold_seconds 180 (0-1800), poll_seconds
+    30 (5-300), timeout_seconds 600 (60-3600), max_5xx 5; hold < timeout.
+  - v2 runtime (core/v2_runtime.py) builds the shared pieces (file kill switch, policy
+    with it, approvals, store, pipeline with the real agent + ReadOnlyAws) the same way for
+    the dashboard, the MCP real backend and ChaosEngine. Lazy: ChaosEngine.v2_runtime()
+    builds it on first use; open_incident() raises unless CHAOS_PILOT_V2=true.
+  - Dashboard v2: app/v2_api.py router always mounted, but every route returns 404 while
+    the flag is off (checked before the engine is built - a test caught that the first
+    version built the v1 engine on a 404) and 403 for non-loopback clients. Routes:
+    POST/GET /api/incidents, GET /api/incidents/{id}, GET /api/approvals,
+    POST /api/approvals/{id}/approve|reject (actor dashboard:<OS user>), GET /api/audit,
+    GET /api/v2/config, GET /v2. Static views use the existing el() helper, text only.
+    No link from the v1 page yet (left v1 static files untouched).
+  - Demo data for /v2 (demo/v2_demo.py): real pipeline/policy/approvals/kill switch/store,
+    canned investigator + in-memory fake ECS + instant checks, data in <data_dir>/demo.
+    Wired through DemoEngine.v2_runtime_builder.
+  - Real MCP backend (mcp_server/real_backend.py) selected by CHAOS_PILOT_MCP_BACKEND=
+    demo|real (default demo; unknown value refuses to start). Both backends now use the
+    shared file kill switch. investigate runs to the approval request (1-3 min); apply_fix
+    runs execute in a thread and waits up to 60 s, verification continues in background;
+    verify_recovery = one pass; chaos/regression lists empty so guards refuse them (M7/M9).
+    Evidence items map tool+call_id -> source. No MCP progress notifications (docs only).
+  - Token usage per incident (owner addition 3) is on the incident (findings.usage), in
+    the dashboard incident view, the MCP incident:// report and the postmortem Cost line.
+  Known limits: blast-radius history per process; remediation uses the process's own AWS
+  credentials; v1 pipeline does not see an engage made by the MCP server.
+  Files: chaos_pilot/core/{pipeline_v2,v2_runtime,killswitch,config,engine}.py;
+         chaos_pilot/incidents/{v2,store,models}.py; chaos_pilot/verify/;
+         chaos_pilot/remediation/{engine,executors}.py; chaos_pilot/audit/log.py;
+         chaos_pilot/mcp_server/{approvals,guards,server,models,approve_cli,real_backend}.py;
+         chaos_pilot/demo/{seed,v2_demo}.py; app/{main,v2_api}.py; app/static/v2.html,
+         css/v2.css, js/v2/*; chaos-pilot.example.yaml; tests/pipeline_v2/;
+         tests/test_file_kill_switch.py; tests/test_mcp_approvals.py;
+         tests/test_blindness.py; tests/test_config_v2.py; docs/v2/{MCP,SECURITY,AGENT}.md;
+         README.md; progress.md.
+
+2026-12-11 | uncommitted | v2 M4: investigation agent (chaos_pilot/agent/) - phase A
+  What:  Claude tool-use loop over the M3 evidence tools, Findings (spec §10, no category),
+         evidence-exists check, rule-based fallback, deterministic fix planner, postmortem
+         template, owner smoke script. Not wired into any pipeline yet (phase B, M5).
+         Details: docs/v2/AGENT.md.
+  Decisions:
+  - Input is only (problem, scope). The problem text is redacted before use. A blindness
+    test pins the signature; prompt, task text and the submit schema are word-checked.
+  - Manual loop on messages.create (not the SDK tool runner): we need per-call audit,
+    budgets, untrusted wrapping and the evidence-exists check between turns.
+  - Request shape for current models (Opus 5.5 default): tool_choice auto (forced tool
+    choice is a 400), submit_findings is a strict tool and the prompt names it; adaptive
+    thinking; effort set explicitly (agent.effort, default high); the whole assistant content
+    (thinking blocks included) is appended back unchanged. Prompt caching: cache_control on
+    the system prompt and on the last tool; tools sorted so the prefix is byte-stable.
+    Server-side refusal fallback (beta) not used: our fallback is the rule-based baseline.
+  - Evidence results go back as <evidence tool call_id untrusted="true">json</evidence>;
+    "<evidence"/"</evidence" inside the json is escaped so text cannot close the wrapper.
+  - Budgets from chaos-pilot.yaml agent.* (owner addition 3): max_tool_calls 15 (1-30),
+    max_seconds 180 (10-900), max_tokens 300000 (10k-2M; input + output + cache read/write
+    summed per incident), min_fix_confidence 0.6, effort high, model = agent.model, else
+    $CHAOS_PILOT_LLM_MODEL, else claude-opus-5-5. Hit -> confidence min(x0.5, 0.4),
+    escalate_to_human, note. Token usage per incident is kept in findings.usage (shown in
+    report and postmortem) to compare cost per incident before the benchmark.
+  - Errors: API error/timeout/refusal/max_tokens stop retried once; invalid findings or a
+    turn without a tool call get one correction; then agent/baseline.py (scenario-free,
+    confidence <= 0.5, always escalates, never suggests a fix), labelled "fallback". v1
+    rule_based.py untouched (it takes a scenario name).
+  - Evidence-exists check: items citing call_ids not produced by a successful call in this
+    run are dropped, -0.15 confidence each (floor 0.1); the tool name is overwritten with the
+    one that really produced the call. No valid evidence -> confidence <= 0.3 + escalate.
+  - Instruction-like text in evidence (pattern list) -> note + escalate. Defence in depth
+    only; the planner takes no parameter from text.
+  - Fix planner is deterministic. suggested_fix (action, service, reason; no params) is a
+    hint. Parameters come from fresh run_tool reads, one read per (tool, args) per plan
+    (cached, consistent snapshot). Rollback target must have reached a steady state in the
+    deployment history (rule 17), else escalate. Restore needs exactly one CloudTrail
+    RevokeSecurityGroupIngress on the service's SGs (tcp, one port, one source group) and
+    the rule must still be missing. Scale is +1 within policy limits. One service per
+    incident. No fix for no_fault_found, escalate_to_human or confidence < floor.
+  - Postmortem: template always; optional polish callable falls back to the template.
+  - scripts/agent_smoke.py (owner-only, CHAOS_PILOT_LIVE_LLM=1): --dry-api sends TWO small
+    real requests with the exact request shape (owner addition 2 asked for one; a second is
+    needed to test the thinking pass-back); full mode runs the agent on a real env and
+    prints findings, trace, the planned fix (not executed) and token usage.
+  - Config: chaos-pilot.yaml gains an optional agent: section (core/config.py).
+  Files: chaos_pilot/agent/{__init__,findings,prompts,llm,investigator,baseline,
+         fix_planner,postmortem}.py; chaos_pilot/core/config.py; chaos-pilot.example.yaml;
+         scripts/agent_smoke.py; tests/agent/ (conftest, test_investigator, test_safety,
+         test_fix_planner, test_postmortem, test_smoke_script); tests/test_blindness.py;
+         tests/test_config_v2.py; docs/v2/AGENT.md; progress.md.
+
 2026-12-11 | uncommitted | v2 M3: read-only evidence tools (chaos_pilot/evidence/)
   What:  12 read-only tools for the M4 agent: list_services, get_service_events,
          get_stopped_tasks, get_recent_deployments, diff_task_definitions, get_logs,

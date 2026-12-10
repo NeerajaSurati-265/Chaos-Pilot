@@ -97,7 +97,34 @@ python -m uvicorn app.main:app --reload
 Without uv, any Python 3.11+ works:
 `python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt`.
 
-The v2 MCP server (demo backend for now) is described in [docs/v2/MCP.md](docs/v2/MCP.md).
+The v2 MCP server (demo or real backend) is described in [docs/v2/MCP.md](docs/v2/MCP.md),
+and the v2 investigation agent in [docs/v2/AGENT.md](docs/v2/AGENT.md).
+
+### v2 dashboard (Ask / Incident / Approvals)
+
+With `CHAOS_PILOT_V2=true` the app also serves **http://127.0.0.1:8000/v2** (localhost only):
+- **Ask:** describe a problem in plain words and pick services.
+- **Incident:** follow the investigation, findings, evidence, proposed fix with policy verdict
+  and undo plan, then approve or reject it.
+- **Approvals:** every pending request, including ones the MCP server opened.
+
+Try it without AWS or an LLM first, on demo data:
+
+```bash
+CHAOS_PILOT_V2=true CHAOS_PILOT_DEMO_DATA=true python -m uvicorn app.main:app
+```
+
+On real data it reads AWS through the read-only evidence tools, calls the Claude API
+(`ant auth login` or `ANTHROPIC_API_KEY`), and after your approval changes AWS:
+
+```bash
+CHAOS_PILOT_V2=true CHAOS_PILOT_CONFIG=$PWD/chaos-pilot.yaml \
+  CHAOS_PILOT_DATA_DIR=$PWD/.chaos-pilot python -m uvicorn app.main:app
+```
+
+Use the same `CHAOS_PILOT_DATA_DIR` for the MCP server and the dashboard. They then share the
+kill switch, approvals and incidents. With v2 off, `/v2` and the v2 API answer 404 and v1 is
+unchanged.
 
 The app uses your normal AWS credentials (`AWS_PROFILE` or environment variables). With no region configured it uses `ap-south-1`, the Terraform default.
 

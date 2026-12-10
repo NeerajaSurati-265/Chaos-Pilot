@@ -127,3 +127,83 @@ class RestoreSecurityGroupRule:
             f"Restored tcp/{context.port} from {context.source_security_group_id} "
             f"on {context.security_group_id}"
         )
+
+
+def _active_service(ecs, context: RemediationContext) -> dict:
+    services = ecs.describe_services(cluster=context.cluster, services=[context.service]).get(
+        "services", [])
+    if not services or services[0].get("status") != "ACTIVE":
+        raise PreconditionFailed(f"Service {context.service} is not ACTIVE")
+    return services[0]
+
+
+class ForceNewDeployment:
+    """Replaces the service's tasks with fresh ones on the same task definition (v2 M5)."""
+
+    action = "force_new_deployment"
+
+    def __init__(self, ecs_client=None, region: str | None = None):
+        self._ecs = ecs_client
+        self._region = region
+
+    @property
+    def ecs(self):
+        if self._ecs is None:
+            self._ecs = make_client("ecs", region_name=self._region)
+        return self._ecs
+
+    def check_preconditions(self, context: RemediationContext) -> None:
+        _require(context, "cluster", "service")
+        _active_service(self.ecs, context)
+
+    def execute(self, context: RemediationContext) -> str:
+        _require(context, "cluster", "service")
+        self.ecs.update_service(cluster=context.cluster, service=context.service,
+                                forceNewDeployment=True)
+        return f"Started a new deployment of {context.service}"
+
+
+class ScaleServiceUp:
+    """Raises desiredCount by a bounded amount (v2 M5). Refuses when the live desired count is
+    no longer the one the plan (and the approval) was based on."""
+
+    action = "scale_service_up"
+
+    def __init__(self, ecs_client=None, region: str | None = None, *, max_increase: int = 2,
+                 max_desired: int = 6):
+        self._ecs = ecs_client
+        self._region = region
+        self.max_increase = max_increase
+        self.max_desired = max_desired
+
+    @property
+    def ecs(self):
+        if self._ecs is None:
+            self._ecs = make_client("ecs", region_name=self._region)
+        return self._ecs
+
+    def _bounds(self, context: RemediationContext) -> int:
+        if context.desired_count is None or context.increase is None:
+            raise PreconditionFailed("The plan has no current desired count or increase")
+        if not 1 <= context.increase <= self.max_increase:
+            raise PreconditionFailed(f"increase {context.increase} is outside 1..{self.max_increase}")
+        target = context.desired_count + context.increase
+        if target > self.max_desired:
+            raise PreconditionFailed(f"{target} tasks exceeds the limit of {self.max_desired}")
+        return target
+
+    def check_preconditions(self, context: RemediationContext) -> None:
+        _require(context, "cluster", "service")
+        self._bounds(context)
+        live = _active_service(self.ecs, context).get("desiredCount")
+        if live != context.desired_count:
+            raise PreconditionFailed(
+                f"{context.service} desired count is now {live}, the plan was based on "
+                f"{context.desired_count}; propose the fix again")
+
+    def execute(self, context: RemediationContext) -> str:
+        _require(context, "cluster", "service")
+        target = self._bounds(context)
+        self.ecs.update_service(cluster=context.cluster, service=context.service,
+                                desiredCount=target)
+        return f"Scaled {context.service} from {context.desired_count} to {target} tasks"

@@ -95,3 +95,65 @@ def test_importing_evidence_loads_no_forbidden_module(tmp_path):
     modules = json.loads(proc.stdout)
     assert "chaos_pilot.evidence.registry" in modules
     assert sorted(m for m in modules if _forbidden(m)) == []
+
+
+# ---- the agent (M4) ----------------------------------------------------------------------------
+
+def test_agent_prompt_task_and_submit_schema_have_no_hidden_class_words():
+    from chaos_pilot.agent.findings import submit_findings_tool
+    from chaos_pilot.agent.prompts import (
+        NO_SUBMIT_MESSAGE,
+        SYSTEM_PROMPT,
+        TOOL_BUDGET_MESSAGE,
+        render_task,
+    )
+    texts = [SYSTEM_PROMPT, NO_SUBMIT_MESSAGE, TOOL_BUDGET_MESSAGE,
+             render_task("checkout is slow", {"env": "staging", "services": ["cart-api"]}),
+             json.dumps(submit_findings_tool())]
+    for text in texts:
+        found = sorted({m.group(0).lower() for m in FORBIDDEN_WORDS.finditer(text)})
+        assert found == [], found
+
+
+def test_agent_input_is_only_problem_and_scope():
+    import inspect
+
+    from chaos_pilot.agent.investigator import Investigator
+    params = list(inspect.signature(Investigator.investigate).parameters)
+    assert params == ["self", "problem", "scope"]
+
+
+def test_findings_have_no_label_field():
+    from chaos_pilot.agent.findings import Findings
+    fields = set(Findings.model_fields)
+    assert not {f for f in fields if FORBIDDEN_WORDS.search(f) or f in {"category", "label",
+                                                                         "kind", "fault_type"}}
+
+
+# ---- pipeline v2, recovery checks and the real MCP backend (M5/M6b) ---------------------------
+
+PIPELINE_SIDE = [REPO / "chaos_pilot" / "core" / "pipeline_v2.py",
+                 REPO / "chaos_pilot" / "core" / "v2_runtime.py",
+                 REPO / "chaos_pilot" / "mcp_server" / "real_backend.py",
+                 *sorted((REPO / "chaos_pilot" / "verify").rglob("*.py"))]
+
+
+@pytest.mark.parametrize("path", PIPELINE_SIDE, ids=lambda p: str(p.relative_to(REPO)))
+def test_pipeline_side_has_no_forbidden_imports(path):
+    bad = sorted(n for n in _imports(path) if _forbidden(n))
+    assert not bad, f"{path.name} imports {bad}"
+
+
+def test_importing_the_real_pipeline_loads_no_forbidden_module(tmp_path):
+    code = ("import sys, json\n"
+            "import chaos_pilot.core.v2_runtime, chaos_pilot.mcp_server.real_backend\n"
+            "import chaos_pilot.verify.recovery\n"
+            "print(json.dumps(sorted(sys.modules)))\n")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    env["PYTHONPATH"] = str(REPO)
+    proc = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                          capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    modules = json.loads(proc.stdout)
+    assert "chaos_pilot.core.pipeline_v2" in modules
+    assert sorted(m for m in modules if _forbidden(m)) == []

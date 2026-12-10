@@ -2,12 +2,15 @@
 
 build_server(...) wires a ChaosPilotService (today: the scripted DemoService) behind eight
 tools and three resources. The safety checks live here, in guards.py, and use the M1 code
-(policy v2, kill switch, config, audit log, redaction). There is no tool that issues, lists
-or returns approval values: only a human can approve (approve_cli.py, later the dashboard).
+(policy v2, kill switch, config, audit log, redaction). Approvals have no value to pass: a
+changing call opens a request bound to the exact planned call, a human approves it in the
+dashboard or approve_cli.py, and the next identical call consumes it (v2 M5). Nothing about an
+approval can be supplied, guessed or leaked through the conversation.
 
 Every tool call writes exactly one "mcp_tool_call" audit event (tool, redacted arguments,
-status, approval requested/consumed, policy verdict, refusal reason). An approval value is
-never written: arguments are audited with approval_token replaced by a yes/no flag.
+status, approval requested/consumed, policy verdict, refusal reason).
+
+Backend: CHAOS_PILOT_MCP_BACKEND=demo (default, canned data) or real (agent + pipeline v2).
 
 Run over stdio:  CHAOS_PILOT_V2=true python -m chaos_pilot.mcp_server.server
 Nothing may be printed to stdout (that is the protocol channel); logs go to stderr.
@@ -43,9 +46,10 @@ ACTOR = "mcp_client"
 INSTRUCTIONS = (
     "Chaos-Pilot investigates problems in the ShopEase services and proposes fixes. "
     "Start with investigate(problem). Read-only tools never change anything. apply_fix, "
-    "run_regression_tests and run_chaos_experiment need a one-time approval value that "
-    "only a human can create, outside this chat: call them without approval_token first, "
-    "then ask the user to approve the request and give you the value. Never guess a value."
+    "run_regression_tests and run_chaos_experiment usually need a human's approval: the "
+    "first call returns awaiting_approval with a request id. Ask the user to approve that "
+    "request in the Chaos-Pilot dashboard (or the approve CLI), then call the same tool "
+    "again with the same arguments. There is no approval value to ask for or pass."
 )
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False,
@@ -61,11 +65,8 @@ UNKNOWN_INCIDENT = "Unknown incident '{id}'. Call investigate(problem) first to 
 
 
 def _audit_args(args: dict) -> dict:
-    """Arguments safe to audit: the approval value is replaced by whether one was given."""
-    out = {k: v for k, v in args.items() if k != "approval_token"}
-    if "approval_token" in args:
-        out["approval_token_provided"] = args["approval_token"] is not None
-    return out
+    """Arguments as audited (the audit log redacts them again)."""
+    return dict(args)
 
 
 def build_server(
@@ -115,7 +116,7 @@ def build_server(
                 reasons=result.reasons,
                 approval_requested=status == "awaiting_approval",
                 approval_request_id=result.request_id,
-                approval_consumed=status == "executed" and args.get("approval_token") is not None,
+                approval_consumed=status == "executed" and result.request_id is not None,
             )
         elif isinstance(result, FixProposal):
             payload["policy"] = result.policy.model_dump()
@@ -162,7 +163,7 @@ def build_server(
             verdict = decision.decision.value
             rule = {
                 "AUTO": "Policy allows this without approval.",
-                "HUMAN_APPROVAL": "apply_fix needs a one-time approval from a human.",
+                "HUMAN_APPROVAL": "apply_fix needs a human to approve the request it opens.",
                 "DENY": "Policy refuses this action; apply_fix will not run it.",
                 "ESCALATE": "A human must take over; apply_fix will not run anything.",
             }[verdict]
@@ -204,46 +205,42 @@ def build_server(
     @server.tool(
         annotations=DESTRUCTIVE,
         description=(
-            "Apply the proposed fix for an incident. Changes infrastructure. Needs a one-time "
-            "approval from a human unless policy allows it automatically (never in prod). "
-            "Call without approval_token to create an approval request; ask the user to "
-            "approve it, then call again with the value they give you. The kill switch and "
-            "policy are checked on every call."
+            "Apply the proposed fix for an incident. Changes infrastructure. Needs a human's "
+            "approval unless policy allows it automatically (never in prod): the first call "
+            "returns awaiting_approval with a request id; ask the user to approve it in the "
+            "dashboard, then call apply_fix again. The kill switch and policy are checked on "
+            "every call; an approval works once, for exactly this fix."
         ),
     )
-    def apply_fix(incident_id: str, approval_token: str | None = None) -> ActionResult:
-        return call("apply_fix", {"incident_id": incident_id, "approval_token": approval_token},
-                    lambda: guards.apply_fix(incident_id, approval_token))
+    def apply_fix(incident_id: str) -> ActionResult:
+        return call("apply_fix", {"incident_id": incident_id},
+                    lambda: guards.apply_fix(incident_id))
 
     @server.tool(
         annotations=CHANGES_STAGING,
         description=(
             "Run the regression tests in staging, for one service or all. Always needs a "
-            "one-time approval from a human: call without approval_token to create the "
-            "request, then call again with the value the user gives you."
+            "human's approval: the first call returns awaiting_approval with a request id; "
+            "after the user approves it in the dashboard, call again with the same arguments."
         ),
     )
-    def run_regression_tests(service: str | None = None,
-                             approval_token: str | None = None) -> ActionResult:
-        return call("run_regression_tests",
-                    {"service": service, "approval_token": approval_token},
-                    lambda: guards.run_regression_tests(service, approval_token))
+    def run_regression_tests(service: str | None = None) -> ActionResult:
+        return call("run_regression_tests", {"service": service},
+                    lambda: guards.run_regression_tests(service))
 
     @server.tool(
         annotations=DESTRUCTIVE,
         description=(
             "Run a chaos experiment on a configured staging or sandbox target "
-            "('env/service' or a service name). Never production. Always needs a one-time "
-            "approval from a human: call without approval_token to create the request, then "
-            "call again with the value the user gives you. Faults: "
-            + ", ".join(backend.chaos_faults()) + "."
+            "('env/service' or a service name). Never production. Always needs a human's "
+            "approval: the first call returns awaiting_approval with a request id; after the "
+            "user approves it in the dashboard, call again with the same arguments. Faults: "
+            + (", ".join(backend.chaos_faults()) or "none in this backend") + "."
         ),
     )
-    def run_chaos_experiment(fault: str, target: str,
-                             approval_token: str | None = None) -> ActionResult:
-        return call("run_chaos_experiment",
-                    {"fault": fault, "target": target, "approval_token": approval_token},
-                    lambda: guards.run_chaos_experiment(fault, target, approval_token))
+    def run_chaos_experiment(fault: str, target: str) -> ActionResult:
+        return call("run_chaos_experiment", {"fault": fault, "target": target},
+                    lambda: guards.run_chaos_experiment(fault, target))
 
     # ---- resources -------------------------------------------------------------------------
 
@@ -275,12 +272,36 @@ def _stderr(message: str) -> None:
     print(message, file=sys.stderr)
 
 
+BACKENDS = ("demo", "real")
+
+
+def selected_backend() -> str:
+    import os
+    return os.getenv("CHAOS_PILOT_MCP_BACKEND", "demo").strip().lower() or "demo"
+
+
+def build_components(backend_name: str, config_path=None):
+    """(service, safety, kill_switch, approvals) for a backend. Both use the shared file
+    kill switch and approvals in the data dir; the real one also the incident store and
+    pipeline v2."""
+    if backend_name == "real":
+        from chaos_pilot.core.v2_runtime import build_v2_runtime
+        from chaos_pilot.mcp_server.real_backend import RealService
+        runtime = build_v2_runtime(config_path)
+        return RealService(runtime), runtime.safety, runtime.kill_switch, runtime.approvals
+    from chaos_pilot.core.config import build_v2_safety, load_config
+    from chaos_pilot.core.killswitch import FileKillSwitch
+    from chaos_pilot.mcp_server.demo_backend import DemoService
+    kill_switch = FileKillSwitch(load_config(config_path).data_dir)
+    safety = build_v2_safety(kill_switch=kill_switch, config_path=config_path)
+    approvals = ApprovalStore(safety.config.data_dir, audit=safety.audit)
+    return DemoService(), safety, kill_switch, approvals
+
+
 def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(stream=sys.stderr, level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    from chaos_pilot.core.config import ConfigError, build_v2_safety, v2_enabled
-    from chaos_pilot.core.killswitch import KillSwitch
-    from chaos_pilot.mcp_server.demo_backend import DemoService
+    from chaos_pilot.core.config import ConfigError, v2_enabled
     from chaos_pilot.policy.v2 import PolicyConfigError
 
     if not v2_enabled():
@@ -288,16 +309,24 @@ def main(argv: list[str] | None = None) -> int:
                 "The MCP server is v2-only. Set CHAOS_PILOT_V2=true (e.g. "
                 "`claude mcp add chaos-pilot -e CHAOS_PILOT_V2=true -- ...`).")
         return 2
-    kill_switch = KillSwitch()
+    backend_name = selected_backend()
+    if backend_name not in BACKENDS:
+        _stderr(f"chaos-pilot MCP server: CHAOS_PILOT_MCP_BACKEND must be one of "
+                f"{', '.join(BACKENDS)}, got {backend_name!r}.")
+        return 2
     try:
-        safety = build_v2_safety(kill_switch=kill_switch)
+        service, safety, kill_switch, approvals = build_components(backend_name)
     except (ConfigError, PolicyConfigError) as exc:
         _stderr(f"chaos-pilot MCP server: refusing to start, invalid v2 config: {exc}")
         return 2
-    approvals = ApprovalStore(safety.config.data_dir, audit=safety.audit)
-    logger.warning("Using the DEMO backend: canned incidents, nothing real is read or changed.")
-    logger.info("Data dir: %s (audit log, approvals)", safety.config.data_dir.resolve())
-    build_server(DemoService(), safety, kill_switch, approvals).run("stdio")
+    if backend_name == "demo":
+        logger.warning("Using the DEMO backend: canned incidents, nothing real is read or changed.")
+    else:
+        logger.warning("Using the REAL backend: investigations read AWS and call the Claude API; "
+                       "fixes change AWS after a human approves them.")
+    logger.info("Data dir: %s (audit log, approvals, kill switch, incidents)",
+                safety.config.data_dir.resolve())
+    build_server(service, safety, kill_switch, approvals).run("stdio")
     return 0
 
 

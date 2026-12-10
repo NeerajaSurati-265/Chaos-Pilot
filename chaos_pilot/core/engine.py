@@ -99,6 +99,36 @@ class ChaosEngine:
         }
         # Only one experiment runs at a time against the test service.
         self._running = threading.Lock()
+        # v2 runtime (M5): shared kill switch, approvals, incident store, pipeline v2. Built
+        # on first use (startup writes nothing); never touched while CHAOS_PILOT_V2 is off.
+        self._v2_runtime = None
+        self._v2_runtime_lock = threading.Lock()
+        self.v2_runtime_builder = None  # tests/demo may set: () -> V2Runtime
+
+    def v2_runtime(self):
+        if self.v2 is None:
+            raise ExperimentNotAllowed("Pipeline v2 needs CHAOS_PILOT_V2=true")
+        with self._v2_runtime_lock:
+            if self._v2_runtime is None:
+                if self.v2_runtime_builder is not None:
+                    self._v2_runtime = self.v2_runtime_builder()
+                else:
+                    from chaos_pilot.core.v2_runtime import build_v2_runtime
+                    self._v2_runtime = build_v2_runtime()
+            return self._v2_runtime
+
+    def open_incident(self, problem: str, services: list[str] | None = None,
+                      env: str | None = None, *, background: bool = True):
+        """v2 only: open an incident from a problem described in plain words and run the v2
+        pipeline (investigate -> ... -> wait for approval -> fix -> verify) in a thread."""
+        runtime = self.v2_runtime()
+        incident = runtime.pipeline.open(problem, services, env, origin="dashboard")
+        if background:
+            threading.Thread(target=runtime.pipeline.run, args=(incident.id,),
+                             name=f"pipeline-v2-{incident.id}", daemon=True).start()
+        else:
+            runtime.pipeline.run(incident.id)
+        return incident
 
     def _bad_deployment(self):
         if not self.target_group_arn:

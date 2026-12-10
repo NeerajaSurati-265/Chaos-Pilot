@@ -20,6 +20,9 @@ class RemediationContext:
     # Recorded at injection: the ALB-to-ECS rule existed and was captured before it was removed.
     known_good_rule_captured: bool = False
     rule_description: str | None = None
+    # v2 (M5) scale_service_up: the desired count the plan was based on, and the increase.
+    desired_count: int | None = None
+    increase: int | None = None
 
 
 class RemediationStatus(str, Enum):

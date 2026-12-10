@@ -77,10 +77,17 @@ class DemoEngine(ChaosEngine):
             gate=lambda: True,
         )
         self.cluster, self.service = "demo-cluster", "demo-service"
+        # v2 (CHAOS_PILOT_V2=true): canned pipeline v2 runtime for the /v2 dashboard.
+        self.v2_runtime_builder = _demo_v2_runtime
 
     def _scenario(self, name: str) -> DemoScenario:
         variant = getattr(self._local, "variant", "success")
         return DemoScenario(name, variant, self.timings, self.kill_switch)
+
+
+def _demo_v2_runtime():
+    from chaos_pilot.demo.v2_demo import build_demo_v2_runtime
+    return build_demo_v2_runtime()
 
 
 def build_demo_engine(timings: DemoTimings | None = None, seed: bool = True) -> DemoEngine:

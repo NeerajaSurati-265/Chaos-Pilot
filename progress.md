@@ -2,7 +2,7 @@
 
 Last updated: 2026-12-11. Sources: `decisions.txt`, `projectcontext.md`,
 `docs/v2/PROJECT_CONTEXT_V2.md`, git history.
-Tests: **1003 passing** on Python 3.12 (mocked AWS only; 805 before v2 M3, 741 before v2 M6a,
+Tests: **1171 passing** on Python 3.12 (mocked AWS and LLM only; 1077 after v2 M4, 1003 before v2 M4, 805 before v2 M3, 741 before v2 M6a,
 552 before v2 M2, 324 before v2 M0/M1).
 
 ## Workflow status
@@ -139,8 +139,11 @@ unset or false.
 | M1 Safety foundation | Done, not yet committed |
 | M2 ShopEase workload | Done, not yet committed |
 | M6a MCP shell (demo backend) | Done, committed |
-| M3 Evidence tools (read-only) | Done, not yet committed |
-| M4–M5, M6 (real backend), M7–M11 | Not started |
+| M3 Evidence tools (read-only) | Done, committed |
+| M4 Investigation agent | Done, not yet committed |
+| M5 Pipeline v2 + dashboard v2 + shared kill switch + approvals with no value | Done, not yet committed |
+| M6b Real MCP backend | Done, not yet committed |
+| M7–M11 | Not started |
 
 ### M0: Prep (done, not yet committed)
 
@@ -201,7 +204,60 @@ Not done yet:
 - The AWS path (ALB routing, NAT source IP rule, DynamoDB cart) is untested against AWS.
 - Orders are kept in checkout-api memory.
 
-### M3: Read-only evidence tools (done, not yet committed)
+### M5 + M6b: Pipeline v2, dashboard v2, real MCP backend (done, not yet committed)
+
+Full suite at the end: **1171 passed, 0 failed, 0 skipped** (1077 after phase A, 1003 before
+M4). Everything is tested with a scripted LLM, stubbed AWS and fake executor clients. Never
+run against real AWS or the real Claude API.
+
+| Piece | Where | Tested by |
+|---|---|---|
+| v2 incident (REHEARSING state, own transitions, JSON) + JSON store shared across processes | `chaos_pilot/incidents/v2.py`, `incidents/store.py` | `tests/pipeline_v2/test_pipeline_v2.py` |
+| Pipeline v2 (open → investigate → plan → policy → rehearsal placeholder → approval → remediate → verify → postmortem + notify), audit per stage | `chaos_pilot/core/pipeline_v2.py` | `tests/pipeline_v2/test_pipeline_v2.py` |
+| Executors ForceNewDeployment, ScaleServiceUp (stale desired count refused) | `remediation/executors.py` | `tests/pipeline_v2/test_recovery_and_executors.py` |
+| Recovery checks (running == desired, targets healthy, ALB 5xx; hold + timeout), `verify:` config | `chaos_pilot/verify/recovery.py`, `core/config.py` | `test_recovery_and_executors.py`, `tests/test_config_v2.py` |
+| Shared file kill switch, fail closed | `core/killswitch.py` (`FileKillSwitch`) | `tests/test_file_kill_switch.py` |
+| Approvals with no value, by binding, fail closed | `mcp_server/approvals.py`, `guards.py`, `server.py`, `approve_cli.py` | `tests/test_mcp_approvals.py` |
+| v2 runtime wiring, `ChaosEngine.open_incident` | `core/v2_runtime.py`, `core/engine.py` | `tests/pipeline_v2/test_dashboard_v2.py` |
+| Dashboard v2 API + `/v2` views (Ask, Incident, Approvals), localhost only | `app/v2_api.py`, `app/static/v2.html`, `app/static/js/v2/` | `tests/pipeline_v2/test_dashboard_v2.py`, JS syntax test |
+| Demo data for `/v2` | `chaos_pilot/demo/v2_demo.py` | `test_dashboard_v2.py` |
+| Real MCP backend (`CHAOS_PILOT_MCP_BACKEND=real`) | `mcp_server/real_backend.py` | `tests/pipeline_v2/test_mcp_real_backend.py` |
+| Blindness for pipeline v2, verify and the real backend | | `tests/test_blindness.py` |
+
+Not done yet:
+- **Owner checks** (in order):
+  1. the dashboard with demo data;
+  2. `scripts/agent_smoke.py --dry-api`, then a full run against ShopEase staging;
+  3. Claude Code via MCP with the real backend;
+  4. the M3 real-AWS checks.
+- The blast-radius history is per process.
+- Remediation uses the process's own credentials.
+- No rehearsal (M8), no chaos (M7), no regression tests (M9).
+- No link from the v1 dashboard to `/v2`.
+- No MCP progress notifications.
+
+### M4: Investigation agent (done, not yet committed)
+
+Details: `docs/v2/AGENT.md`. Phase A gate: full suite **1077 passed, 0 failed, 0 skipped**
+(1003 before). Not wired into a pipeline yet (M5).
+
+| Piece | Where | Tested by |
+|---|---|---|
+| Tool-use loop, budgets, untrusted wrapping, LLM audit | `chaos_pilot/agent/investigator.py`, `llm.py`, `prompts.py` | `tests/agent/test_investigator.py` |
+| Findings + strict submit schema, evidence-exists check | `findings.py`, `investigator.py` | `test_investigator.py` |
+| Rule-based fallback (no labels) | `baseline.py` | `test_investigator.py` |
+| Redaction of every LLM request, instruction-like text in evidence | `investigator.py` | `tests/agent/test_safety.py` |
+| Fix planner (4 actions, grounded params, refusals) | `fix_planner.py` | `tests/agent/test_fix_planner.py` |
+| Postmortem template | `postmortem.py` | `tests/agent/test_postmortem.py` |
+| Agent settings in chaos-pilot.yaml (`agent.*`) | `core/config.py` | `tests/test_config_v2.py` |
+| Blindness (signature, prompt, schema words) | | `tests/test_blindness.py` |
+| Owner smoke script (`--dry-api`, full run) | `scripts/agent_smoke.py` | `tests/agent/test_smoke_script.py` |
+
+Not done yet:
+- Never run against the real Claude API or real AWS. Run `scripts/agent_smoke.py --dry-api`
+  first.
+
+### M3: Read-only evidence tools (done, committed)
 
 Details: `docs/v2/EVIDENCE.md`. 12 internal tools for the M4 agent (not exposed over MCP).
 198 new tests (805 → 1003 passed, 0 failed, 0 skipped).

@@ -1,13 +1,13 @@
-"""Owner-only dev CLI to approve or reject MCP approval requests (stand-in for the dashboard).
+"""Owner-only CLI to approve or reject approval requests (the dashboard does the same).
 
     python -m chaos_pilot.mcp_server.approve_cli list [--all]
     python -m chaos_pilot.mcp_server.approve_cli approve <request_id>
     python -m chaos_pilot.mcp_server.approve_cli reject <request_id>
 
 It reads the same chaos-pilot.yaml / CHAOS_PILOT_DATA_DIR as the MCP server, so both use one
-approvals file. `approve` prints the one-time approval value in this terminal only. Give it
-to the MCP client yourself; it is never stored (only its hash) and never logged. Approve and
-reject are written to the audit log with your OS user name and the time.
+approvals file. Approving creates nothing to copy: the MCP client (or the pipeline) just
+calls again and the approval is consumed once, for exactly the planned call it was opened
+for. Approve and reject are written to the audit log with your OS user name and the time.
 """
 import argparse
 import getpass
@@ -57,10 +57,9 @@ def main(argv: list[str] | None = None, *, out=None, err=None) -> int:
                       file=out)
             return 0
         if args.command == "approve":
-            token, expires = store.approve(args.request_id, actor)
-            print(f"Approved request {args.request_id} as {actor}.", file=out)
-            print(f"One-time approval value (use once, expires {expires}):", file=out)
-            print(token, file=out)
+            expires = store.approve(args.request_id, actor)
+            print(f"Approved request {args.request_id} as {actor}; usable once until "
+                  f"{expires}. Ask the client to call the same tool again.", file=out)
             return 0
         store.reject(args.request_id, actor)
         print(f"Rejected request {args.request_id} as {actor}.", file=out)

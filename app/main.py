@@ -7,9 +7,11 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import analytics, incident_view
+from app.v2_api import router as v2_router
 from app.catalog import build_scenarios
 from app.reports import render_markdown
 from chaos_pilot.core.aws import resolved_region
+from chaos_pilot.core.config import v2_enabled
 from chaos_pilot.core.engine import AcknowledgeRefused, ChaosEngine, CleanupUnverified
 from chaos_pilot.experiments.task_failure import ExperimentNotAllowed
 from chaos_pilot.policy.engine import DEFAULT_RULES
@@ -23,6 +25,8 @@ app = FastAPI(
 
 STATIC_DIR = Path(__file__).parent / "static"
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+# v2 routes (M5): every one answers 404 while CHAOS_PILOT_V2 is off.
+app.include_router(v2_router)
 
 
 @app.get("/", include_in_schema=False)
@@ -68,9 +72,26 @@ def status(engine: ChaosEngine = Depends(get_engine)):
     return engine.get_status()
 
 
+def _shared_kill_switch(engine):
+    """v2 only: the file kill switch shared with the MCP server and pipeline v2."""
+    if not v2_enabled() or getattr(engine, "v2", None) is None:
+        return None
+    return engine.v2_runtime().kill_switch
+
+
+def _kill_switch_status(engine) -> dict:
+    status = engine.kill_switch.status()
+    shared = _shared_kill_switch(engine)
+    if shared is not None:
+        shared_status = shared.status()
+        status = dict(status) if status["engaged"] else dict(shared_status)
+        status["shared"] = shared_status
+    return status
+
+
 @app.get("/kill-switch")
 def kill_switch_status(engine: ChaosEngine = Depends(get_engine)):
-    return engine.kill_switch.status()
+    return _kill_switch_status(engine)
 
 
 @app.post("/kill-switch/engage")
@@ -78,13 +99,19 @@ def engage_kill_switch(
     reason: str = "engaged via API", engine: ChaosEngine = Depends(get_engine)
 ):
     engine.kill_switch.engage(reason)
-    return engine.kill_switch.status()
+    shared = _shared_kill_switch(engine)
+    if shared is not None:
+        shared.engage(reason)
+    return _kill_switch_status(engine)
 
 
 @app.post("/kill-switch/release")
 def release_kill_switch(engine: ChaosEngine = Depends(get_engine)):
     engine.kill_switch.release()
-    return engine.kill_switch.status()
+    shared = _shared_kill_switch(engine)
+    if shared is not None:
+        shared.release()
+    return _kill_switch_status(engine)
 
 
 @app.post("/experiments/task-failure")

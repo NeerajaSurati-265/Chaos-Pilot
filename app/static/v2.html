@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chaos-Pilot v2</title>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/v2.css">
+</head>
+<body>
+  <header class="v2-top">
+    <a class="v2-brand" href="/v2">Chaos-Pilot <span>v2</span></a>
+    <nav class="v2-nav" aria-label="Views">
+      <a href="#ask">Ask</a>
+      <a href="#incidents">Incidents</a>
+      <a href="#approvals">Approvals <span id="approval-count" class="v2-count"></span></a>
+      <a href="/">v1 dashboard</a>
+    </nav>
+    <div id="v2-status" class="v2-status"></div>
+  </header>
+  <div id="v2-banner"></div>
+  <main id="v2-view" class="v2-main"></main>
+  <script type="module" src="/static/js/v2/main.js"></script>
+</body>
+</html>

@@ -1,28 +1,30 @@
-"""Approvals issued by a human, never by the MCP client.
+"""Approvals issued by a human, never by the MCP client, and never passed through the LLM.
 
-Flow: a changing MCP call without an approval value creates a *pending request* here. The
-owner approves it outside the MCP conversation (approve_cli.py today, the dashboard in M5),
-which creates a one-time approval value. The owner hands that value to the client, and the
-next call presents it.
+Flow (v2 M5): a changing call (MCP apply_fix, a dashboard incident, a chaos or regression run)
+that needs approval creates a *pending request* here, bound to the exact planned call. A human
+approves or rejects it outside the conversation (dashboard, or approve_cli.py). The next call
+for that exact planned call finds the approved request and consumes it. No approval value is
+created, shown, stored or typed anywhere, so there is nothing a model could see, guess or leak.
 
-- The value comes from secrets.token_urlsafe(32). Only its sha256 is stored; the plain value
-  is returned once by approve() and never written anywhere.
-- It is single use and expires `ttl` seconds after approval (default 15 min). A pending
-  request expires `ttl` seconds after it was created.
-- It is bound to the *whole planned call*: a sha256 over canonical JSON of the kind, the
-  incident, the action, the target, the env and the parameters. If anything in the plan
-  changes between approval and use, the value no longer matches.
-- It lives in one JSON file in Chaos-Pilot's data dir, shared by the MCP server and the CLI
-  (separate processes). Every read-modify-write holds an exclusive fcntl lock on a sidecar
-  lock file. Writes go to a temp file that then replaces the original (atomic), with mode 0600.
+- Single use: consume_approved() marks the request USED atomically; a second call finds it used.
+- Expiry: a pending request expires `ttl` seconds after it was created, an approval `ttl`
+  seconds after it was given (default 15 min each).
+- Bound to the *whole planned call*: a sha256 over canonical JSON of the kind, the incident,
+  the action, the target, the env and the parameters. If anything changes, the approval does
+  not match and a new request is needed.
+- One JSON file in Chaos-Pilot's data dir, shared by the dashboard, the MCP server and the CLI
+  (separate processes). Every read-modify-write holds an exclusive fcntl lock on a sidecar lock
+  file; writes go to a temp file that replaces the original (atomic), mode 0600.
+- Fail closed: once the file has been created (a marker records that), a missing, unreadable
+  or corrupt file means nothing is approved: consume_approved() returns None and every other
+  call raises ApprovalsUnavailable. It is logged.
 """
 import contextlib
 import fcntl
 import hashlib
-import hmac
 import json
+import logging
 import os
-import secrets
 import tempfile
 import uuid
 from dataclasses import dataclass
@@ -30,25 +32,28 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_TTL_SECONDS = 15 * 60
 FILE_NAME = "approvals.json"
 LOCK_NAME = "approvals.lock"
+MARKER_NAME = "approvals.created"
 
 PENDING, APPROVED, REJECTED, USED = "pending", "approved", "rejected", "used"
 
 
 class ApprovalError(Exception):
-    """The approval value or request cannot be used. The message is safe to show."""
+    """The request cannot be approved, rejected or created. The message is safe to show."""
+
+
+class ApprovalsUnavailable(ApprovalError):
+    """The approvals file is missing (after it existed), unreadable or corrupt: fail closed."""
 
 
 def binding_hash(binding: dict) -> str:
     """sha256 over the canonical JSON of everything the approval covers."""
     canonical = json.dumps(binding, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(canonical.encode()).hexdigest()
-
-
-def _token_hash(token: str) -> str:
-    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def _utc_now() -> datetime:
@@ -76,6 +81,7 @@ class ApprovalStore:
         self.data_dir = Path(data_dir)
         self.path = self.data_dir / FILE_NAME
         self.lock_path = self.data_dir / LOCK_NAME
+        self.marker_path = self.data_dir / MARKER_NAME
         self.ttl = timedelta(seconds=ttl_seconds)
         self._clock = clock
         self._audit = audit  # chaos_pilot.audit.log.AuditLog or None
@@ -95,11 +101,23 @@ class ApprovalStore:
 
     def _load(self) -> dict:
         if not self.path.exists():
+            if self.marker_path.exists():
+                self._unavailable("missing")
             return {"requests": {}}
-        data = json.loads(self.path.read_text(encoding="utf-8"))
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self._unavailable("unreadable or corrupt")
         if not isinstance(data, dict) or not isinstance(data.get("requests"), dict):
-            raise ApprovalError(f"{self.path} is not a valid approvals file")
+            self._unavailable("not a valid approvals file")
         return data
+
+    def _unavailable(self, why: str):
+        logger.error("Approvals file %s is %s: nothing counts as approved (fail closed)",
+                     self.path, why)
+        raise ApprovalsUnavailable(
+            f"The approvals file is {why}, so nothing counts as approved. "
+            f"Check {self.path} before approving anything again.")
 
     def _save(self, data: dict) -> None:
         fd, tmp = tempfile.mkstemp(dir=self.data_dir, prefix=".approvals.", suffix=".tmp")
@@ -110,6 +128,8 @@ class ApprovalStore:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, self.path)
+            if not self.marker_path.exists():
+                self.marker_path.write_text("created\n", encoding="utf-8")
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
@@ -119,10 +139,10 @@ class ApprovalStore:
         return self._clock()
 
     @staticmethod
-    def _expired(stamp: str, now: datetime) -> bool:
-        return datetime.fromisoformat(stamp) <= now
+    def _expired(stamp: str | None, now: datetime) -> bool:
+        return stamp is None or datetime.fromisoformat(stamp) <= now
 
-    # ---- requests (created by the MCP layer) -----------------------------------------------
+    # ---- requests --------------------------------------------------------------------------
 
     def request(self, binding: dict, summary: str) -> PendingRequest:
         """Create a pending request for this exact call, or return the open one for it."""
@@ -143,8 +163,7 @@ class ApprovalStore:
                 "status": PENDING,
                 "created_at": now.isoformat(),
                 "expires_at": (now + self.ttl).isoformat(),
-                "token_hash": None,
-                "token_expires_at": None,
+                "approval_expires_at": None,
                 "decided_by": None,
                 "decided_at": None,
                 "used_at": None,
@@ -153,10 +172,10 @@ class ApprovalStore:
             self._save(data)
         return PendingRequest(rid, summary, rec["created_at"], rec["expires_at"], reused=False)
 
-    # ---- human decisions (CLI today, dashboard in M5) --------------------------------------
+    # ---- human decisions (dashboard, approve_cli) ------------------------------------------
 
     def list(self, include_closed: bool = False) -> list[dict]:
-        """Requests without any hash, newest first. Expired pending ones show as expired."""
+        """Requests, newest first. Expired ones show as expired."""
         now = self._now()
         with self._locked():
             data = self._load()
@@ -165,37 +184,40 @@ class ApprovalStore:
             status = rec["status"]
             if status == PENDING and self._expired(rec["expires_at"], now):
                 status = "expired"
-            if status == APPROVED and self._expired(rec["token_expires_at"], now):
+            if status == APPROVED and self._expired(rec.get("approval_expires_at"), now):
                 status = "expired"
             if not include_closed and status != PENDING:
                 continue
+            binding = rec.get("binding") or {}
             out.append({
                 "request_id": rid,
                 "summary": rec["summary"],
                 "status": status,
                 "created_at": rec["created_at"],
                 "expires_at": rec["expires_at"],
+                "approval_expires_at": rec.get("approval_expires_at"),
                 "decided_by": rec["decided_by"],
+                "kind": binding.get("kind"),
+                "incident_id": binding.get("incident_id"),
             })
         return sorted(out, key=lambda r: r["created_at"], reverse=True)
 
-    def approve(self, request_id: str, actor: str) -> tuple[str, str]:
-        """Approve a pending request. Returns (approval value, expires_at). Shown once."""
+    def approve(self, request_id: str, actor: str) -> str:
+        """Approve a pending request. Returns when the approval expires. Nothing is handed
+        out: the next call for the same planned call consumes it."""
         now = self._now()
-        token = secrets.token_urlsafe(32)
         with self._locked():
             data = self._load()
             rec = self._open_request(data, request_id, now)
             rec.update(
                 status=APPROVED,
-                token_hash=_token_hash(token),
-                token_expires_at=(now + self.ttl).isoformat(),
+                approval_expires_at=(now + self.ttl).isoformat(),
                 decided_by=actor,
                 decided_at=now.isoformat(),
             )
             self._save(data)
         self._record(actor, request_id, rec, "approved")
-        return token, rec["token_expires_at"]
+        return rec["approval_expires_at"]
 
     def reject(self, request_id: str, actor: str) -> None:
         now = self._now()
@@ -227,44 +249,54 @@ class ApprovalStore:
             "decided_at": rec["decided_at"],
         })
 
-    # ---- use (MCP layer) -------------------------------------------------------------------
+    # ---- use (MCP layer, pipeline v2) -------------------------------------------------------
 
-    def _match(self, data: dict, token: str, binding: dict, now: datetime) -> tuple[str, dict]:
-        if not isinstance(token, str) or not token:
-            raise ApprovalError("Approval value is empty")
-        wanted = _token_hash(token)
-        for rid, rec in data["requests"].items():
-            stored = rec.get("token_hash")
-            if stored and hmac.compare_digest(stored, wanted):
-                break
-        else:
-            raise ApprovalError("Approval value is not valid")
-        if rec["status"] == USED:
-            raise ApprovalError(f"Approval for request {rid} was already used")
-        if rec["status"] != APPROVED:
-            raise ApprovalError(f"Request {rid} is {rec['status']}, not approved")
-        if self._expired(rec["token_expires_at"], now):
-            raise ApprovalError(f"Approval for request {rid} expired at {rec['token_expires_at']}")
-        if not hmac.compare_digest(rec["binding_hash"], binding_hash(binding)):
-            raise ApprovalError(
-                f"Approval for request {rid} was issued for a different call "
-                f"({rec['summary']}); the incident, action, target, env or parameters differ"
-            )
-        return rid, rec
-
-    def check(self, token: str, binding: dict) -> str:
-        """Raise ApprovalError unless the value is valid for exactly this call. No side effects."""
-        now = self._now()
-        with self._locked():
-            rid, _ = self._match(self._load(), token, binding, now)
-        return rid
-
-    def consume(self, token: str, binding: dict) -> str:
-        """Check and mark used, atomically. A second consume of the same value fails."""
+    def status_for(self, binding: dict) -> dict:
+        """The newest request for exactly this planned call: {status, request_id, ...}.
+        status is pending, approved, rejected, used, expired or none."""
+        digest = binding_hash(binding)
         now = self._now()
         with self._locked():
             data = self._load()
-            rid, rec = self._match(data, token, binding, now)
-            rec.update(status=USED, used_at=now.isoformat())
-            self._save(data)
-        return rid
+        matches = [(rid, rec) for rid, rec in data["requests"].items()
+                   if rec["binding_hash"] == digest]
+        if not matches:
+            return {"status": "none", "request_id": None}
+        rid, rec = max(matches, key=lambda m: m[1]["created_at"])
+        status = rec["status"]
+        if status == PENDING and self._expired(rec["expires_at"], now):
+            status = "expired"
+        if status == APPROVED and self._expired(rec.get("approval_expires_at"), now):
+            status = "expired"
+        return {"status": status, "request_id": rid, "summary": rec["summary"],
+                "expires_at": rec["expires_at"], "decided_by": rec["decided_by"],
+                "used_at": rec.get("used_at"), "reported": bool(rec.get("reported"))}
+
+    def mark_reported(self, request_id: str) -> None:
+        """Remember that a rejection was told to the caller once; the next call for the same
+        planned call then opens a fresh request instead of repeating the rejection."""
+        with self._locked():
+            data = self._load()
+            rec = data["requests"].get(request_id)
+            if rec is not None and not rec.get("reported"):
+                rec["reported"] = True
+                self._save(data)
+
+    def consume_approved(self, binding: dict) -> str | None:
+        """Atomically find an approved, unexpired request for exactly this planned call and
+        mark it used. Returns its id, or None: not approved, used, expired, or the file cannot
+        be trusted (fail closed)."""
+        digest = binding_hash(binding)
+        now = self._now()
+        try:
+            with self._locked():
+                data = self._load()
+                for rid, rec in data["requests"].items():
+                    if (rec["binding_hash"] == digest and rec["status"] == APPROVED
+                            and not self._expired(rec.get("approval_expires_at"), now)):
+                        rec.update(status=USED, used_at=now.isoformat())
+                        self._save(data)
+                        return rid
+        except ApprovalsUnavailable:
+            return None
+        return None

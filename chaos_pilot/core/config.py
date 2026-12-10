@@ -62,6 +62,46 @@ class BlastRadiusLimits:
     max_actions_per_hour: int = MAX_ACTIONS_PER_HOUR[0]
 
 
+DEFAULT_LLM_MODEL = "claude-opus-5-5"
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+# Agent budget bounds: (default, min, max).
+AGENT_MAX_TOOL_CALLS = (15, 1, 30)
+AGENT_MAX_SECONDS = (180, 10, 900)
+AGENT_MAX_TOKENS = (300_000, 10_000, 2_000_000)
+
+
+# Recovery verification bounds (v2 M5): (default, min, max).
+VERIFY_HOLD_SECONDS = (180, 0, 1800)
+VERIFY_POLL_SECONDS = (30, 5, 300)
+VERIFY_TIMEOUT_SECONDS = (600, 60, 3600)
+VERIFY_MAX_5XX = (5, 0, 100_000)
+
+
+def default_llm_model() -> str:
+    return os.getenv("CHAOS_PILOT_LLM_MODEL") or DEFAULT_LLM_MODEL
+
+
+@dataclass(frozen=True)
+class AgentSettings:
+    """The v2 investigation agent (M4): model and per-incident budgets."""
+    model: str = field(default_factory=default_llm_model)
+    effort: str = "high"
+    max_tool_calls: int = AGENT_MAX_TOOL_CALLS[0]
+    max_seconds: int = AGENT_MAX_SECONDS[0]
+    max_tokens: int = AGENT_MAX_TOKENS[0]  # input + output tokens per incident
+    min_fix_confidence: float = 0.6
+
+
+@dataclass(frozen=True)
+class VerifySettings:
+    """Recovery checks after a v2 fix (M5): all must hold for hold_seconds, checked every
+    poll_seconds, giving up after timeout_seconds."""
+    hold_seconds: int = VERIFY_HOLD_SECONDS[0]
+    poll_seconds: int = VERIFY_POLL_SECONDS[0]
+    timeout_seconds: int = VERIFY_TIMEOUT_SECONDS[0]
+    max_5xx: int = VERIFY_MAX_5XX[0]  # ALB target 5xx per check window
+
+
 def _default_environments() -> dict[str, Environment]:
     return {name: Environment(name, name) for name in TIERS}
 
@@ -74,6 +114,8 @@ class ChaosPilotConfig:
     policy_rules: Path = DEFAULT_RULES_FILE
     data_dir: Path = Path(DEFAULT_DATA_DIR)
     dry_run: bool = False
+    agent: AgentSettings = field(default_factory=AgentSettings)
+    verify: VerifySettings = field(default_factory=VerifySettings)
     source: Path | None = None  # file it was loaded from; None = defaults
 
     @property
@@ -81,7 +123,8 @@ class ChaosPilotConfig:
         return self.data_dir / "audit.jsonl"
 
 
-_TOP_KEYS = {"environments", "chaos", "blast_radius", "policy_rules", "data_dir", "dry_run"}
+_TOP_KEYS = {"environments", "chaos", "blast_radius", "policy_rules", "data_dir", "dry_run",
+             "agent", "verify"}
 
 
 def _require(cond: bool, message: str):
@@ -100,6 +143,56 @@ def _int_in_range(value, name: str, bounds: tuple[int, int]) -> int:
         f"blast_radius.{name} must be between 1 and {bounds[1]}, got {value}",
     )
     return value
+
+
+def _agent_int(raw: dict, key: str, bounds: tuple[int, int, int], section: str = "agent") -> int:
+    value = raw.get(key, bounds[0])
+    _require(isinstance(value, int) and not isinstance(value, bool),
+             f"{section}.{key} must be an integer, got {value!r}")
+    _require(bounds[1] <= value <= bounds[2],
+             f"{section}.{key} must be between {bounds[1]} and {bounds[2]}, got {value}")
+    return value
+
+
+def _verify_settings(raw: dict) -> VerifySettings:
+    verify = _section(raw, "verify", {})
+    _require(isinstance(verify, dict), "verify must be a mapping")
+    extra = set(verify) - {"hold_seconds", "poll_seconds", "timeout_seconds", "max_5xx"}
+    _require(not extra, f"verify: unknown key(s) {sorted(extra)}")
+    settings = VerifySettings(
+        hold_seconds=_agent_int(verify, "hold_seconds", VERIFY_HOLD_SECONDS, "verify"),
+        poll_seconds=_agent_int(verify, "poll_seconds", VERIFY_POLL_SECONDS, "verify"),
+        timeout_seconds=_agent_int(verify, "timeout_seconds", VERIFY_TIMEOUT_SECONDS, "verify"),
+        max_5xx=_agent_int(verify, "max_5xx", VERIFY_MAX_5XX, "verify"),
+    )
+    _require(settings.hold_seconds < settings.timeout_seconds,
+             "verify.hold_seconds must be less than verify.timeout_seconds")
+    return settings
+
+
+def _agent_settings(raw: dict) -> AgentSettings:
+    agent = _section(raw, "agent", {})
+    _require(isinstance(agent, dict), "agent must be a mapping")
+    extra = set(agent) - {"model", "effort", "max_tool_calls", "max_seconds", "max_tokens",
+                          "min_fix_confidence"}
+    _require(not extra, f"agent: unknown key(s) {sorted(extra)}")
+    model = agent.get("model")
+    if model is None:
+        model = default_llm_model()
+    _require(isinstance(model, str) and model.strip(), "agent.model must be a non-empty string")
+    effort = agent.get("effort", "high")
+    _require(effort in EFFORTS, f"agent.effort must be one of {EFFORTS}, got {effort!r}")
+    floor = agent.get("min_fix_confidence", 0.6)
+    _require(isinstance(floor, (int, float)) and not isinstance(floor, bool) and 0 <= floor <= 1,
+             f"agent.min_fix_confidence must be a number from 0 to 1, got {floor!r}")
+    return AgentSettings(
+        model=model.strip(),
+        effort=effort,
+        max_tool_calls=_agent_int(agent, "max_tool_calls", AGENT_MAX_TOOL_CALLS),
+        max_seconds=_agent_int(agent, "max_seconds", AGENT_MAX_SECONDS),
+        max_tokens=_agent_int(agent, "max_tokens", AGENT_MAX_TOKENS),
+        min_fix_confidence=float(floor),
+    )
 
 
 def _section(raw: dict, key: str, empty):
@@ -234,6 +327,8 @@ def load_config(path: str | Path | None = None) -> ChaosPilotConfig:
         policy_rules=rules_path,
         data_dir=data_dir,
         dry_run=dry_run,
+        agent=_agent_settings(raw),
+        verify=_verify_settings(raw),
         source=source,
     )
 

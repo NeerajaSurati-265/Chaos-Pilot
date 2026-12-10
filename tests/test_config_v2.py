@@ -188,3 +188,61 @@ def test_env_overrides(tmp_path, monkeypatch):
 def test_empty_file_gives_defaults(tmp_path):
     config = load_config(write(tmp_path, ""))
     assert config.blast_radius == BlastRadiusLimits(1, 3)
+
+
+# ---- agent settings (v2 M4) --------------------------------------------------------------------
+
+def test_agent_defaults(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHAOS_PILOT_LLM_MODEL", raising=False)
+    agent = load_config(write(tmp_path, "dry_run: false\n")).agent
+    assert (agent.model, agent.effort, agent.max_tool_calls, agent.max_seconds,
+            agent.max_tokens, agent.min_fix_confidence) == (
+        "claude-opus-5-5", "high", 15, 180, 300_000, 0.6)
+
+
+def test_agent_model_from_env_unless_set_in_yaml(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHAOS_PILOT_LLM_MODEL", "claude-sonnet-5-5")
+    assert load_config(write(tmp_path, "dry_run: false\n")).agent.model == "claude-sonnet-5-5"
+    path = write(tmp_path, "agent:\n  model: claude-haiku-5-5\n  max_tokens: 50000\n")
+    agent = load_config(path).agent
+    assert agent.model == "claude-haiku-5-5" and agent.max_tokens == 50_000
+
+
+def test_example_file_agent_section():
+    agent = load_config(REPO / "chaos-pilot.example.yaml").agent
+    assert agent.max_tool_calls == 15 and agent.effort == "high"
+
+
+@pytest.mark.parametrize("body, message", [
+    ("agent: 5\n", "agent must be a mapping"),
+    ("agent:\n  colour: red\n", "unknown key"),
+    ("agent:\n  model: ''\n", "agent.model"),
+    ("agent:\n  effort: extreme\n", "agent.effort"),
+    ("agent:\n  max_tool_calls: 31\n", "agent.max_tool_calls"),
+    ("agent:\n  max_tool_calls: true\n", "agent.max_tool_calls"),
+    ("agent:\n  max_seconds: 5\n", "agent.max_seconds"),
+    ("agent:\n  max_tokens: 1000\n", "agent.max_tokens"),
+    ("agent:\n  min_fix_confidence: 1.5\n", "min_fix_confidence"),
+])
+def test_invalid_agent_settings(tmp_path, body, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write(tmp_path, body))
+
+
+def test_verify_defaults_and_example_file(tmp_path):
+    verify = load_config(write(tmp_path, "dry_run: false\n")).verify
+    assert (verify.hold_seconds, verify.poll_seconds, verify.timeout_seconds,
+            verify.max_5xx) == (180, 30, 600, 5)
+    assert load_config(REPO / "chaos-pilot.example.yaml").verify == verify
+
+
+@pytest.mark.parametrize("body, message", [
+    ("verify: []\n", "verify must be a mapping"),
+    ("verify:\n  hold: 3\n", "unknown key"),
+    ("verify:\n  poll_seconds: 1\n", "verify.poll_seconds"),
+    ("verify:\n  max_5xx: -1\n", "verify.max_5xx"),
+    ("verify:\n  hold_seconds: 700\n", "less than verify.timeout_seconds"),
+])
+def test_invalid_verify_settings(tmp_path, body, message):
+    with pytest.raises(ConfigError, match=message):
+        load_config(write(tmp_path, body))

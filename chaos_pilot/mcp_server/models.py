@@ -101,7 +101,7 @@ class Check(BaseModel):
 
 class ActionResult(BaseModel):
     """Outcome of a changing call (apply_fix, run_regression_tests, run_chaos_experiment)."""
-    status: Literal["executed", "awaiting_approval", "denied", "dry_run"]
+    status: Literal["executed", "awaiting_approval", "rejected", "denied", "dry_run"]
     tool: str
     incident_id: str | None = None
     target: str | None = None

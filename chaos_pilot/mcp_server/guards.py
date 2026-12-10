@@ -5,12 +5,15 @@ apply_fix, in order:
   2. policy v2 decide(action, target, env, diag)  -> DENY/ESCALATE: status "denied"
   3. dry-run mode                                 -> status "dry_run" with the planned call;
                                                      no approval requested or consumed
-  4. approval: none -> pending request, status "awaiting_approval" (AUTO skips this, and
-     only rules.yaml can make an action AUTO, never in prod). Invalid, expired, used,
-     rejected or issued for a different planned call -> ToolError
+  4. approval, looked up by the exact planned call (no approval value exists; v2 M5):
+     none / expired -> a pending request, status "awaiting_approval"; pending -> the same;
+     rejected -> status "rejected" once, then a fresh request; used -> ToolError for a fix
+     (already applied), a fresh request for chaos/regression runs; approvals file missing
+     or corrupt -> ToolError (fail closed). AUTO skips this, and only rules.yaml can make an
+     action AUTO, never in prod. An approval for a different planned call never matches.
   5. re-check 1 and 2, and that the backend's plan is still the one approved
-  6. consume the approval, call the backend through audit.perform(), record the executed
-     action in the policy's ActionHistory (blast radius)
+  6. consume the approval atomically (one caller wins), call the backend through
+     audit.perform(), record the executed action in the policy's ActionHistory
 
 run_chaos_experiment and run_regression_tests use the same steps, with two differences:
 the fault must be one the backend knows and every target must be a configured chaos target
@@ -84,19 +87,58 @@ class Guards:
         )
 
     def _awaiting(self, base: dict, binding: dict, summary: str) -> ActionResult:
-        req = self.approvals.request(binding, summary)
+        try:
+            req = self.approvals.request(binding, summary)
+        except ApprovalError as exc:
+            raise ToolError(f"Approval refused: {exc} Nothing was run.") from exc
         return ActionResult(
             status="awaiting_approval",
             request_id=req.request_id,
             expires_at=req.expires_at,
             approve_command=APPROVE_COMMAND.format(request_id=req.request_id),
             detail=(
-                f"Approval needed for: {summary}. A human must approve request "
-                f"{req.request_id} outside this chat; call again with the approval value "
-                f"they give you. The request expires at {req.expires_at}."
+                f"Approval needed for: {summary}. Ask the user to approve request "
+                f"{req.request_id} in the Chaos-Pilot dashboard (Approvals) or with the "
+                f"approve CLI, then call this tool again with the same arguments. There is "
+                f"no approval value to pass. The request expires at {req.expires_at}."
             ),
             **base,
         )
+
+    def _approval_state(self, binding: dict) -> dict:
+        try:
+            return self.approvals.status_for(binding)
+        except ApprovalError as exc:
+            raise ToolError(f"Approval refused: {exc} Nothing was run.") from exc
+
+    def _gate(self, base: dict, binding: dict, summary: str, *,
+              used_refuses: bool) -> ActionResult | None:
+        """None when an approval for exactly this planned call is ready to consume;
+        otherwise the result to return (awaiting / rejected). Raises for a used fix."""
+        state = self._approval_state(binding)
+        status = state["status"]
+        if status == "approved":
+            return None
+        if status == "rejected" and not state["reported"]:
+            self.approvals.mark_reported(state["request_id"])
+            return ActionResult(
+                status="rejected", request_id=state["request_id"],
+                detail=(f"A human rejected request {state['request_id']} ({summary}). "
+                        "Nothing was run. Do not retry unless the user asks; calling again "
+                        "opens a new approval request."),
+                **base,
+            )
+        if status == "used" and used_refuses:
+            raise ToolError(f"This fix was already applied with approval request "
+                            f"{state['request_id']} at {state['used_at']}. Nothing was run.")
+        return self._awaiting(base, binding, summary)
+
+    def _consume(self, binding: dict) -> str:
+        rid = self.approvals.consume_approved(binding)
+        if rid is None:
+            raise ToolError("Approval refused: the approval is no longer valid (used, expired "
+                            "or the approvals file cannot be read). Nothing was run.")
+        return rid
 
     def _dry_run(self, base: dict, call: CallPreview, incident_id: str | None) -> ActionResult:
         perform(
@@ -109,18 +151,6 @@ class Guards:
             **base,
         )
 
-    def _check_approval(self, token: str, binding: dict) -> None:
-        try:
-            self.approvals.check(token, binding)
-        except ApprovalError as exc:
-            raise ToolError(f"Approval refused: {exc}. Nothing was run.") from exc
-
-    def _consume(self, token: str, binding: dict) -> None:
-        try:
-            self.approvals.consume(token, binding)
-        except ApprovalError as exc:
-            raise ToolError(f"Approval refused: {exc}. Nothing was run.") from exc
-
     def _execute(self, call: CallPreview, invoke, incident_id: str | None):
         return perform(
             self.audit, PlannedCall(call.service, call.operation, dict(call.params)),
@@ -129,7 +159,7 @@ class Guards:
 
     # ---- apply_fix ---------------------------------------------------------------------------
 
-    def apply_fix(self, incident_id: str, approval_token: str | None) -> ActionResult:
+    def apply_fix(self, incident_id: str) -> ActionResult:
         self.check_kill_switch()
         plan = self.service.plan_fix(incident_id)
         decision = self.policy_decision(plan)
@@ -148,11 +178,11 @@ class Guards:
             return self._dry_run(base, plan.call, incident_id)
 
         needs_approval = decision.decision is Decision.HUMAN_APPROVAL
-        if needs_approval and approval_token is None:
+        if needs_approval:
             summary = f"{plan.action} on {plan.service} in {plan.env} for incident {incident_id}"
-            return self._awaiting(base, binding, summary)
-        if approval_token is not None:
-            self._check_approval(approval_token, binding)
+            waiting = self._gate(base, binding, summary, used_refuses=True)
+            if waiting is not None:
+                return waiting
 
         # Re-check right before acting: kill switch, the plan itself, then policy.
         self.check_kill_switch()
@@ -166,14 +196,14 @@ class Guards:
                 return ActionResult(status="denied", reasons=list(recheck.reasons),
                                     detail="Policy refused this action on re-check. Nothing was run.",
                                     **base)
-            if recheck.decision is Decision.HUMAN_APPROVAL and approval_token is None:
+            if recheck.decision is Decision.HUMAN_APPROVAL and not needs_approval:
                 raise ToolError("Policy now requires human approval. Call apply_fix again.")
 
-        if approval_token is not None:
-            self._consume(approval_token, binding)
+        request_id = self._consume(binding) if needs_approval else None
         detail = self._execute(plan.call, lambda: self.service.apply_fix(plan), incident_id)
         self.history.record_executed(plan.incident_id, plan.service, plan.action)
-        return ActionResult(status="executed", planned_call=plan.call, detail=str(detail), **base)
+        return ActionResult(status="executed", planned_call=plan.call, detail=str(detail),
+                            request_id=request_id, **base)
 
     # ---- chaos and regression ----------------------------------------------------------------
 
@@ -200,17 +230,18 @@ class Guards:
             raise ToolError(refusal)
         return env, service
 
-    def _always_approved_run(self, base, binding, summary, call, invoke, token):
+    def _always_approved_run(self, base, binding, summary, call, invoke):
+        """Returns an ActionResult to hand back as is, or (request_id, backend output)."""
         if self.config.dry_run:
             return self._dry_run(base, call, None)
-        if token is None:
-            return self._awaiting(base, binding, summary)
-        self._check_approval(token, binding)
+        waiting = self._gate(base, binding, summary, used_refuses=False)
+        if waiting is not None:
+            return waiting
         self.check_kill_switch()
-        self._consume(token, binding)
-        return self._execute(call, invoke, None)
+        request_id = self._consume(binding)
+        return request_id, self._execute(call, invoke, None)
 
-    def run_chaos_experiment(self, fault: str, target: str, approval_token: str | None) -> ActionResult:
+    def run_chaos_experiment(self, fault: str, target: str) -> ActionResult:
         self.check_kill_switch()
         known = self.service.chaos_faults()
         if fault not in known:
@@ -225,13 +256,15 @@ class Guards:
         summary = f"chaos experiment {fault} on {service} in {env}"
         outcome = self._always_approved_run(
             base, binding, summary, call,
-            lambda: self.service.run_chaos_experiment(fault, env, service), approval_token,
+            lambda: self.service.run_chaos_experiment(fault, env, service),
         )
         if isinstance(outcome, ActionResult):
             return outcome
-        return ActionResult(status="executed", planned_call=call, detail=str(outcome), **base)
+        request_id, detail = outcome
+        return ActionResult(status="executed", planned_call=call, detail=str(detail),
+                            request_id=request_id, **base)
 
-    def run_regression_tests(self, service: str | None, approval_token: str | None) -> ActionResult:
+    def run_regression_tests(self, service: str | None) -> ActionResult:
         self.check_kill_switch()
         tests = [t for t in self.service.list_regression_tests()
                  if service is None or t.service == service]
@@ -250,10 +283,12 @@ class Guards:
         summary = f"regression tests {', '.join(ids)}"
         outcome = self._always_approved_run(
             base, binding, summary, call,
-            lambda: self.service.run_regression_tests(tests), approval_token,
+            lambda: self.service.run_regression_tests(tests),
         )
         if isinstance(outcome, ActionResult):
             return outcome
-        passed = sum(c.passed for c in outcome)
-        return ActionResult(status="executed", planned_call=call, results=outcome,
-                            detail=f"{passed}/{len(outcome)} regression tests passed", **base)
+        request_id, results = outcome
+        passed = sum(c.passed for c in results)
+        return ActionResult(status="executed", planned_call=call, results=results,
+                            request_id=request_id,
+                            detail=f"{passed}/{len(results)} regression tests passed", **base)

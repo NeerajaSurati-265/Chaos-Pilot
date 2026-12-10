@@ -1,7 +1,9 @@
-"""MCP approvals (v2 M6a): human-issued, single use, expiring, bound to the full planned call,
-never returned or logged by the server, and checked together with the kill switch."""
+"""MCP approvals (v2 M6a, reworked in M5): human-issued, single use, expiring, bound to the full
+planned call, with no approval value at all, and checked together with the kill switch.
+The approvals file fails closed when it is missing (after it existed), unreadable or corrupt."""
 import io
 import json
+import logging
 import multiprocessing
 import os
 import stat
@@ -10,7 +12,12 @@ import pytest
 from mcp import Client
 
 from chaos_pilot.mcp_server import approve_cli
-from chaos_pilot.mcp_server.approvals import ApprovalError, ApprovalStore, binding_hash
+from chaos_pilot.mcp_server.approvals import (
+    ApprovalError,
+    ApprovalStore,
+    ApprovalsUnavailable,
+    binding_hash,
+)
 from chaos_pilot.mcp_server.guards import fix_binding
 from tests.mcp_helpers import error_text, make_harness, ok
 
@@ -39,37 +46,40 @@ async def test_apply_without_approval_creates_pending_request_and_runs_nothing(h
     assert req["request_id"] and req["expires_at"]
     assert req["approve_command"] == (
         f"python -m chaos_pilot.mcp_server.approve_cli approve {req['request_id']}")
+    assert "dashboard" in req["detail"] and "no approval value" in req["detail"]
     assert again["request_id"] == req["request_id"]  # an open request is reused
     pending = h.approvals.list()
     assert [p["request_id"] for p in pending] == [req["request_id"]]
     assert "rollback_to_previous_revision on payments-api in prod" in pending[0]["summary"]
+    assert pending[0]["kind"] == "apply_fix" and pending[0]["incident_id"] == iid
     assert h.service.applied == []
     assert h.safety.history.actions_in_last_hour() == 0
 
 
-async def test_valid_approval_executes_once_then_is_refused(h):
+async def test_approved_request_executes_once_then_is_refused(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        done = ok(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
-        assert done["status"] == "executed"
+        h.approvals.approve(req["request_id"], "owner")
+        done = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
+        assert done["status"] == "executed" and done["request_id"] == req["request_id"]
         assert "Nothing real was changed" in done["detail"]
-        again = error_text(await c.call_tool("apply_fix",
-                                             {"incident_id": iid, "approval_token": token}))
-        assert "already used" in again
+        again = error_text(await c.call_tool("apply_fix", {"incident_id": iid}))
+        assert "already applied" in again
         rec = ok(await c.call_tool("verify_recovery", {"incident_id": iid}))
         assert rec["recovered"] is True
     assert len(h.service.applied) == 1
     assert h.safety.history.services_changed(iid) == {"payments-api"}
+    assert h.approvals.status_for(fix_binding(h.service.plan_fix(iid)))["status"] == "used"
 
 
-async def test_expired_approval_is_refused(h):
+async def test_expired_approval_is_not_used(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
+        h.approvals.approve(req["request_id"], "owner")
         h.clock.advance(minutes=16)
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
-    assert "expired" in text and h.service.applied == []
+        again = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
+    assert again["status"] == "awaiting_approval" and again["request_id"] != req["request_id"]
+    assert h.service.applied == []
 
 
 async def test_expired_request_cannot_be_approved(h):
@@ -80,82 +90,107 @@ async def test_expired_request_cannot_be_approved(h):
         h.approvals.approve(req["request_id"], "owner")
 
 
-async def test_approval_for_other_incident_is_refused(h):
+async def test_approval_for_other_incident_does_not_match(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid1, req1 = await _open_and_request(c)
-        iid2, _ = await _open_and_request(c)
-        token, _ = h.approvals.approve(req1["request_id"], "owner")
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid2, "approval_token": token}))
-        assert "different call" in text
-        # Still usable for the incident it was issued for: a refused call consumes nothing.
-        done = ok(await c.call_tool("apply_fix", {"incident_id": iid1, "approval_token": token}))
+        iid2, req2 = await _open_and_request(c)
+        h.approvals.approve(req1["request_id"], "owner")
+        other = ok(await c.call_tool("apply_fix", {"incident_id": iid2}))
+        assert other["status"] == "awaiting_approval"
+        assert other["request_id"] == req2["request_id"]
+        # Still usable for the incident it was given for: nothing was consumed.
+        done = ok(await c.call_tool("apply_fix", {"incident_id": iid1}))
         assert done["status"] == "executed"
     assert [p.incident_id for p in h.service.applied] == [iid1]
 
 
-async def test_approval_for_other_action_is_refused(h):
+async def test_approval_for_other_action_does_not_match(h):
     async with Client(h.server, raise_exceptions=True) as c:
-        iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        # The same value presented for a chaos run (another action) does not match.
-        text = error_text(await c.call_tool("run_chaos_experiment", {
-            "fault": "stop_task", "target": "staging/payments-api", "approval_token": token}))
-    assert "different call" in text
+        _, req = await _open_and_request(c)
+        h.approvals.approve(req["request_id"], "owner")
+        chaos = ok(await c.call_tool("run_chaos_experiment",
+                                     {"fault": "stop_task", "target": "staging/payments-api"}))
+    assert chaos["status"] == "awaiting_approval" and chaos["request_id"] != req["request_id"]
     assert h.service.chaos_runs == []
 
 
 async def test_approval_is_bound_to_full_planned_call(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
+        h.approvals.approve(req["request_id"], "owner")
         # The backend's proposal changes after approval (different target revision).
         h.service.incidents[iid].fix.params["to_revision"] = 50
         h.service.incidents[iid].fix.call.params["taskDefinition"] = "payments-api:50"
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
-        assert "different call" in text
+        changed = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
+        assert changed["status"] == "awaiting_approval"
+        assert changed["request_id"] != req["request_id"]
         # Changing only the env is caught too.
         h.service.incidents[iid].fix.params["to_revision"] = 57
         h.service.incidents[iid].fix.call.params["taskDefinition"] = "payments-api:57"
         h.service.incidents[iid].fix.env = "sandbox"
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
-        assert "different call" in text
+        env_changed = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
+        assert env_changed["status"] == "awaiting_approval"
+        assert env_changed["request_id"] not in (req["request_id"], changed["request_id"])
     assert h.service.applied == []
 
 
-@pytest.mark.parametrize("token", ["garbage", "x" * 43, "", "  "])
-async def test_garbage_approval_is_refused(h, token):
+async def test_plan_changing_during_the_call_is_refused(h, monkeypatch):
     async with Client(h.server, raise_exceptions=True) as c:
-        iid, _ = await _open_and_request(c)
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
-    assert "Approval refused" in text and h.service.applied == []
+        iid, req = await _open_and_request(c)
+        h.approvals.approve(req["request_id"], "owner")
+        real_state = h.approvals.status_for
+
+        def state_then_change(binding):
+            state = real_state(binding)
+            h.service.incidents[iid].fix.call.params["taskDefinition"] = "payments-api:1"
+            return state
+
+        monkeypatch.setattr(h.approvals, "status_for", state_then_change)
+        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid}))
+    assert "changed during this call" in text and h.service.applied == []
 
 
-async def test_rejected_request_cannot_be_used(h):
+@pytest.mark.parametrize("extra", [{"approval_token": "garbage"}, {"token": "x" * 43}])
+async def test_a_made_up_approval_argument_changes_nothing(h, extra):
+    async with Client(h.server, raise_exceptions=True) as c:
+        iid, req = await _open_and_request(c)
+        result = await c.call_tool("apply_fix", {"incident_id": iid, **extra})
+    if not result.is_error:  # the SDK drops unknown arguments
+        assert result.structured_content["status"] == "awaiting_approval"
+        assert result.structured_content["request_id"] == req["request_id"]
+    assert h.service.applied == []
+    assert all("token" not in json.dumps(e["payload"]["args"]) for e in h.tool_events())
+
+
+async def test_rejected_request_is_reported_once_then_a_new_request_opens(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
         h.approvals.reject(req["request_id"], "owner")
         with pytest.raises(ApprovalError, match="already rejected"):
             h.approvals.approve(req["request_id"], "owner")
-        # A new call opens a fresh request instead of reusing the rejected one.
+        rejected = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
+        assert rejected["status"] == "rejected" and rejected["request_id"] == req["request_id"]
+        assert "Nothing was run" in rejected["detail"]
         new = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
-    assert new["request_id"] != req["request_id"]
+    assert new["status"] == "awaiting_approval" and new["request_id"] != req["request_id"]
+    assert h.service.applied == []
 
 
-async def test_kill_switch_refuses_even_with_valid_approval(h):
+async def test_kill_switch_refuses_even_with_approval(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
+        h.approvals.approve(req["request_id"], "owner")
         h.kill_switch.engage("owner pressed stop")
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
+        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid}))
         assert "Kill switch is engaged" in text and "owner pressed stop" in text
         # Read-only tools still work while it is engaged.
         ok(await c.call_tool("get_incident", {"incident_id": iid}))
         chaos = error_text(await c.call_tool("run_chaos_experiment",
                                              {"fault": "stop_task", "target": "payments-api"}))
         assert "Kill switch" in chaos
-        # The refused call did not burn the approval.
+        # The refused call did not use the approval.
         h.kill_switch.release()
-        done = ok(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
+        done = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
         assert done["status"] == "executed"
     assert len(h.service.applied) == 1
 
@@ -163,26 +198,27 @@ async def test_kill_switch_refuses_even_with_valid_approval(h):
 async def test_kill_switch_engaged_between_approval_check_and_run(h, monkeypatch):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        real_check = h.approvals.check
+        h.approvals.approve(req["request_id"], "owner")
+        real_state = h.approvals.status_for
 
-        def check_then_engage(*args, **kwargs):
-            rid = real_check(*args, **kwargs)
+        def state_then_engage(binding):
+            state = real_state(binding)
             h.kill_switch.engage("engaged mid-call")
-            return rid
+            return state
 
-        monkeypatch.setattr(h.approvals, "check", check_then_engage)
-        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
+        monkeypatch.setattr(h.approvals, "status_for", state_then_engage)
+        text = error_text(await c.call_tool("apply_fix", {"incident_id": iid}))
     assert "Kill switch" in text and h.service.applied == []
+    assert real_state(fix_binding(h.service.plan_fix(iid)))["status"] == "approved"
 
 
 async def test_policy_change_between_approval_and_run_denies(h):
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
+        h.approvals.approve(req["request_id"], "owner")
         for i in range(3):  # blast radius used up after approval
             h.safety.history.record_executed(f"inc-x{i}", "cart-api", "force_new_deployment")
-        result = ok(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
+        result = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
     assert result["status"] == "denied" and h.service.applied == []
 
 
@@ -190,11 +226,12 @@ async def test_chaos_run_with_approval_executes_once(h):
     args = {"fault": "add_latency", "target": "staging/checkout-api"}
     async with Client(h.server, raise_exceptions=True) as c:
         req = ok(await c.call_tool("run_chaos_experiment", args))
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        done = ok(await c.call_tool("run_chaos_experiment", {**args, "approval_token": token}))
+        h.approvals.approve(req["request_id"], "owner")
+        done = ok(await c.call_tool("run_chaos_experiment", args))
         assert done["status"] == "executed"
-        again = error_text(await c.call_tool("run_chaos_experiment", {**args, "approval_token": token}))
-        assert "already used" in again
+        again = ok(await c.call_tool("run_chaos_experiment", args))
+        assert again["status"] == "awaiting_approval"  # a new run needs a new approval
+        assert again["request_id"] != req["request_id"]
     assert h.service.chaos_runs == [("add_latency", "staging", "checkout-api")]
     assert h.safety.history.actions_in_last_hour() == 0  # chaos is not remediation
 
@@ -202,12 +239,11 @@ async def test_chaos_run_with_approval_executes_once(h):
 async def test_regression_run_with_approval(h):
     async with Client(h.server, raise_exceptions=True) as c:
         req = ok(await c.call_tool("run_regression_tests", {"service": "payments-api"}))
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        # A value for payments-api's tests does not cover all tests.
-        text = error_text(await c.call_tool("run_regression_tests", {"approval_token": token}))
-        assert "different call" in text
-        done = ok(await c.call_tool("run_regression_tests",
-                                    {"service": "payments-api", "approval_token": token}))
+        h.approvals.approve(req["request_id"], "owner")
+        # An approval for payments-api's tests does not cover all tests.
+        everything = ok(await c.call_tool("run_regression_tests", {}))
+        assert everything["status"] == "awaiting_approval"
+        done = ok(await c.call_tool("run_regression_tests", {"service": "payments-api"}))
         tests = ok(await c.call_tool("list_regression_tests", {}))
     assert done["status"] == "executed" and done["results"][0]["name"] == "rt-001"
     assert h.service.regression_runs == [["rt-001"]]
@@ -222,48 +258,74 @@ async def test_dry_run_does_not_consume_approval(tmp_path):
         iid = inv["incident_id"]
         binding = fix_binding(h.service.plan_fix(iid))
         req = h.approvals.request(binding, "test")
-        token, _ = h.approvals.approve(req.request_id, "owner")
-        result = ok(await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token}))
+        h.approvals.approve(req.request_id, "owner")
+        result = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
     assert result["status"] == "dry_run"
     assert result["planned_call"]["params"]["taskDefinition"] == "payments-api:57"
     assert h.service.applied == []
-    assert h.approvals.check(token, binding) == req.request_id  # still unused
+    assert h.approvals.status_for(binding)["status"] == "approved"  # still unused
 
 
-# ---- the approval value never leaks ------------------------------------------------------------
+# ---- fail closed ---------------------------------------------------------------------------
 
-async def test_no_tool_or_resource_returns_or_issues_an_approval_value(h):
+@pytest.mark.parametrize("damage", ["delete", "corrupt", "wrong_shape", "unreadable"])
+async def test_damaged_approvals_file_grants_nothing(h, damage, caplog):
     async with Client(h.server, raise_exceptions=True) as c:
-        names = {t.name for t in (await c.list_tools()).tools}
-        assert not any("approv" in n or "token" in n for n in names)
         iid, req = await _open_and_request(c)
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        token_hash = json.loads(h.approvals.path.read_text())["requests"][req["request_id"]]["token_hash"]
-        outputs = [json.dumps(req)]
-        done = await c.call_tool("apply_fix", {"incident_id": iid, "approval_token": token})
-        outputs.append(json.dumps(done.structured_content))
-        outputs += [x.text for x in done.content]
-        for tool, args in [("get_incident", {"incident_id": iid}),
-                           ("propose_fix", {"incident_id": iid}),
-                           ("verify_recovery", {"incident_id": iid}),
-                           ("list_regression_tests", {})]:
-            outputs.append(json.dumps(ok(await c.call_tool(tool, args))))
-        for uri in (f"incident://{iid}", f"postmortem://{iid}", "audit://recent"):
-            outputs += [x.text for x in (await c.read_resource(uri)).contents]
-    blob = "\n".join(outputs)
-    assert token not in blob and token_hash not in blob
+        h.approvals.approve(req["request_id"], "owner")
+        path = h.approvals.path
+        if damage == "delete":
+            path.unlink()
+        elif damage == "corrupt":
+            path.write_text("{not json")
+        elif damage == "wrong_shape":
+            path.write_text(json.dumps({"requests": []}))
+        else:
+            path.unlink()
+            path.mkdir()  # reading it fails with an OSError
+        with caplog.at_level(logging.ERROR, logger="chaos_pilot.mcp_server.approvals"):
+            text = error_text(await c.call_tool("apply_fix", {"incident_id": iid}))
+    assert "Approval refused" in text and "nothing counts as approved" in text
+    assert h.service.applied == []
+    assert any("fail closed" in r.message for r in caplog.records)
+    binding = fix_binding(h.service.plan_fix(iid))
+    assert h.approvals.consume_approved(binding) is None
+    with pytest.raises(ApprovalsUnavailable):
+        h.approvals.list()
 
 
-async def test_one_audit_event_per_call_chain_verifies_and_no_token_logged(h):
+def test_fresh_data_dir_has_no_approvals_and_is_not_closed(tmp_path):
+    store = ApprovalStore(tmp_path / "new")
+    assert store.list() == [] and store.consume_approved({"kind": "x"}) is None
+    assert store.status_for({"kind": "x"}) == {"status": "none", "request_id": None}
+
+
+# ---- nothing about an approval leaks --------------------------------------------------------
+
+async def test_no_tool_takes_or_returns_an_approval_value(h):
+    async with Client(h.server, raise_exceptions=True) as c:
+        tools = (await c.list_tools()).tools
+        assert not any("approv" in t.name or "token" in t.name for t in tools)
+        for t in tools:
+            assert not any("token" in p for p in t.input_schema.get("properties", {}))
+        iid, req = await _open_and_request(c)
+        h.approvals.approve(req["request_id"], "owner")
+        done = ok(await c.call_tool("apply_fix", {"incident_id": iid}))
+    assert set(done) >= {"status", "request_id"} and done["status"] == "executed"
+    stored = json.loads(h.approvals.path.read_text())["requests"][req["request_id"]]
+    assert "token_hash" not in stored and "token_expires_at" not in stored
+
+
+async def test_one_audit_event_per_call_and_chain_verifies(h):
     calls = 0
     async with Client(h.server, raise_exceptions=True) as c:
         iid, req = await _open_and_request(c)
         calls += 2
-        token, _ = h.approvals.approve(req["request_id"], "owner")
-        for args in ({"incident_id": iid, "approval_token": "garbage"},
-                     {"incident_id": iid, "approval_token": token},
-                     {"incident_id": iid, "approval_token": token}):
-            await c.call_tool("apply_fix", args)
+        await c.call_tool("apply_fix", {"incident_id": iid})  # still awaiting
+        calls += 1
+        h.approvals.approve(req["request_id"], "owner")
+        for _ in range(2):
+            await c.call_tool("apply_fix", {"incident_id": iid})
             calls += 1
         await c.call_tool("get_incident", {"incident_id": "inc-9999"})
         await c.call_tool("run_chaos_experiment", {"fault": "stop_task", "target": "prod/payments-api"})
@@ -272,30 +334,29 @@ async def test_one_audit_event_per_call_chain_verifies_and_no_token_logged(h):
     events = h.tool_events()
     assert len(events) == calls
     statuses = [e["payload"]["status"] for e in events]
-    assert statuses == ["ok", "awaiting_approval", "refused", "executed", "refused", "error", "refused"]
+    assert statuses == ["ok", "awaiting_approval", "awaiting_approval", "executed", "refused",
+                        "error", "refused"]
     assert events[1]["payload"]["approval_requested"] is True
     assert events[3]["payload"]["approval_consumed"] is True
-    assert events[3]["payload"]["args"] == {"incident_id": iid, "approval_token_provided": True}
+    assert events[3]["payload"]["approval_request_id"] == req["request_id"]
+    assert events[3]["payload"]["args"] == {"incident_id": iid}
     assert events[3]["payload"]["policy"]["decision"] == "HUMAN_APPROVAL"
     assert "Kill switch" not in events[6]["payload"]["error"]
     approvals = [r for r in h.safety.audit.read() if r["event_type"] == "approval"]
     assert len(approvals) == 1 and approvals[0]["actor"] == "owner"
     assert approvals[0]["payload"]["decision"] == "approved"
     assert h.safety.audit.verify() == len(h.safety.audit.read())
-    raw = h.audit_path.read_text()
-    assert token not in raw and "garbage" not in raw
 
 
 # ---- the store itself --------------------------------------------------------------------------
 
-def test_store_keeps_only_hashes_and_private_file(tmp_path):
+def test_store_file_is_private_and_has_no_secret_fields(tmp_path):
     store = ApprovalStore(tmp_path)
     req = store.request({"kind": "x", "n": 1}, "test")
-    token, _ = store.approve(req.request_id, "owner")
-    text = store.path.read_text()
-    assert token not in text
+    store.approve(req.request_id, "owner")
     assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
-    assert "token_hash" not in json.dumps(store.list(include_closed=True))
+    rec = json.loads(store.path.read_text())["requests"][req.request_id]
+    assert rec["status"] == "approved" and not any("token" in k for k in rec)
 
 
 def test_binding_hash_is_order_independent_and_param_sensitive():
@@ -304,22 +365,27 @@ def test_binding_hash_is_order_independent_and_param_sensitive():
     assert binding_hash(a) != binding_hash({"incident_id": "i", "params": {"a": 1, "b": 3}})
 
 
-def _consume_in_process(data_dir, token, binding, queue):
-    try:
-        ApprovalStore(data_dir).consume(token, binding)
-        queue.put("ok")
-    except ApprovalError:
-        queue.put("refused")
+def test_consume_only_matches_the_same_binding(tmp_path):
+    store = ApprovalStore(tmp_path)
+    req = store.request({"kind": "x"}, "test")
+    store.approve(req.request_id, "owner")
+    assert store.consume_approved({"kind": "y"}) is None
+    assert store.consume_approved({"kind": "x"}) == req.request_id
+    assert store.consume_approved({"kind": "x"}) is None
+
+
+def _consume_in_process(data_dir, binding, queue):
+    queue.put("ok" if ApprovalStore(data_dir).consume_approved(binding) else "refused")
 
 
 def test_concurrent_processes_consume_once(tmp_path):
     store = ApprovalStore(tmp_path)
     binding = {"kind": "x"}
     req = store.request(binding, "test")
-    token, _ = store.approve(req.request_id, "owner")
+    store.approve(req.request_id, "owner")
     ctx = multiprocessing.get_context("fork")
     queue = ctx.Queue()
-    procs = [ctx.Process(target=_consume_in_process, args=(tmp_path, token, binding, queue))
+    procs = [ctx.Process(target=_consume_in_process, args=(tmp_path, binding, queue))
              for _ in range(4)]
     for p in procs:
         p.start()
@@ -349,9 +415,8 @@ def test_cli_list_approve_reject(tmp_path, monkeypatch):
     assert code == 0 and r1.request_id in out and r2.request_id in out
 
     code, out, _ = _cli(["approve", r1.request_id], monkeypatch, tmp_path)
-    assert code == 0
-    token = out.strip().splitlines()[-1]
-    assert store.check(token, {"kind": "a"}) == r1.request_id
+    assert code == 0 and "Approved request" in out and "call the same tool again" in out
+    assert store.consume_approved({"kind": "a"}) == r1.request_id
 
     code, out, _ = _cli(["reject", r2.request_id], monkeypatch, tmp_path)
     assert code == 0 and "Rejected" in out
@@ -363,7 +428,14 @@ def test_cli_list_approve_reject(tmp_path, monkeypatch):
 
     audit = [json.loads(line) for line in (tmp_path / "audit.jsonl").read_text().splitlines()]
     assert [a["payload"]["decision"] for a in audit] == ["approved", "rejected"]
-    assert token not in (tmp_path / "audit.jsonl").read_text()
+
+
+def test_cli_reports_a_corrupt_file(tmp_path, monkeypatch):
+    store = ApprovalStore(tmp_path)
+    store.request({"kind": "a"}, "s")
+    store.path.write_text("garbage")
+    code, _, err = _cli(["list"], monkeypatch, tmp_path)
+    assert code == 1 and "nothing counts as approved" in err
 
 
 def test_cli_refuses_without_v2_flag(tmp_path, monkeypatch):
