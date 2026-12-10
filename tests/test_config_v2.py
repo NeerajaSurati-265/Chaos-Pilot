@@ -60,6 +60,27 @@ def test_example_file_loads_with_defaults(monkeypatch):
     assert config.blast_radius == BlastRadiusLimits(1, 3)
     assert config.chaos_targets == ()
     assert config.policy_rules == DEFAULT_RULES_FILE
+    staging = config.environments["staging"]
+    assert staging.cluster == "shopease-staging"
+    assert staging.services == ("frontend", "catalog-api", "cart-api", "checkout-api",
+                                "payments-api")
+    assert config.environments["sandbox"].cluster is None
+
+
+def test_environment_evidence_keys(tmp_path):
+    path = tmp_path / "chaos-pilot.yaml"
+    path.write_text(
+        "environments:\n"
+        "  staging: {tier: staging, cluster: shopease-staging, region: eu-west-1,\n"
+        "            services: [cart-api, payments-api]}\n"
+        "  lab: {tier: sandbox}\n"
+    )
+    config = load_config(path)
+    env = config.environments["staging"]
+    assert (env.cluster, env.services, env.region) == (
+        "shopease-staging", ("cart-api", "payments-api"), "eu-west-1")
+    lab = config.environments["lab"]
+    assert (lab.cluster, lab.services, lab.region) == (None, (), None)
 
 
 def test_full_config_is_parsed_relative_to_the_file(tmp_path):
@@ -98,7 +119,13 @@ def test_full_config_is_parsed_relative_to_the_file(tmp_path):
         ("unknown_key: 1\n", "Unknown config key"),
         ("environments:\n  prod: {tier: live}\n", "tier"),
         ("environments:\n  qa: {}\n", "tier"),
-        ("environments:\n  prod: {tier: prod, region: x}\n", "unknown key"),
+        ("environments:\n  prod: {tier: prod, colour: x}\n", "unknown key"),
+        ("environments:\n  prod: {tier: prod, cluster: 5}\n", "cluster"),
+        ("environments:\n  prod: {tier: prod, cluster: ''}\n", "cluster"),
+        ("environments:\n  prod: {tier: prod, region: [x]}\n", "region"),
+        ("environments:\n  prod: {tier: prod, services: frontend}\n", "services"),
+        ("environments:\n  prod: {tier: prod, services: [a, a]}\n", "services"),
+        ("environments:\n  prod: {tier: prod, services: ['', b]}\n", "services"),
         ("chaos:\n  targets:\n    - {env: prod, service: payments-api}\n", "production"),
         ("environments:\n  production: {tier: staging}\n"
          "chaos:\n  targets:\n    - {env: production, service: x}\n", "production"),

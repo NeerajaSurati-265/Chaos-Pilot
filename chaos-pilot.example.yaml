@@ -8,11 +8,18 @@
 # Environments Chaos-Pilot knows about. tier is one of: prod, staging, sandbox.
 # An environment with tier prod, or named prod/production, can never be set to AUTO in
 # policy rules and can never be a chaos target.
+# cluster / services / region tell the read-only evidence tools where to look. An
+# environment without a cluster cannot be investigated; tools only look at the listed
+# services. region defaults to your AWS profile's region (else ap-south-1).
 environments:
   prod:
     tier: prod
+    cluster: shopease-prod
+    services: [frontend, catalog-api, cart-api, checkout-api, payments-api]
   staging:
     tier: staging
+    cluster: shopease-staging
+    services: [frontend, catalog-api, cart-api, checkout-api, payments-api]
   sandbox:
     tier: sandbox
 

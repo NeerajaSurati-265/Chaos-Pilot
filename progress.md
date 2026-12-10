@@ -2,8 +2,8 @@
 
 Last updated: 2026-12-11. Sources: `decisions.txt`, `projectcontext.md`,
 `docs/v2/PROJECT_CONTEXT_V2.md`, git history.
-Tests: **805 passing** on Python 3.12 (mocked AWS only; 741 before v2 M6a, 552 before v2 M2,
-324 before v2 M0/M1).
+Tests: **1003 passing** on Python 3.12 (mocked AWS only; 805 before v2 M3, 741 before v2 M6a,
+552 before v2 M2, 324 before v2 M0/M1).
 
 ## Workflow status
 
@@ -138,8 +138,9 @@ unset or false.
 | M0 Prep | Done, not yet committed |
 | M1 Safety foundation | Done, not yet committed |
 | M2 ShopEase workload | Done, not yet committed |
-| M6a MCP shell (demo backend) | Done, not yet committed |
-| M3–M5, M6 (real backend), M7–M11 | Not started |
+| M6a MCP shell (demo backend) | Done, committed |
+| M3 Evidence tools (read-only) | Done, not yet committed |
+| M4–M5, M6 (real backend), M7–M11 | Not started |
 
 ### M0: Prep (done, not yet committed)
 
@@ -200,7 +201,31 @@ Not done yet:
 - The AWS path (ALB routing, NAT source IP rule, DynamoDB cart) is untested against AWS.
 - Orders are kept in checkout-api memory.
 
-### M6a: MCP server shell with a demo backend (done, not yet committed)
+### M3: Read-only evidence tools (done, not yet committed)
+
+Details: `docs/v2/EVIDENCE.md`. 12 internal tools for the M4 agent (not exposed over MCP).
+198 new tests (805 → 1003 passed, 0 failed, 0 skipped).
+
+| Piece | Where | Tested by |
+|---|---|---|
+| Registry, Claude tool definitions, `run_tool()` (validate, clamp, errors as data, redact **then** truncate, one `tool_call` audit event) | `chaos_pilot/evidence/registry.py` | `tests/evidence/test_registry.py`, `test_errors.py` |
+| `ReadOnlyAws` allow-list (15 read ops → IAM actions) + AST check + role coverage | `client.py` | `test_readonly.py` |
+| `Scope` (one env: cluster, services, region; fixed window) + config keys | `scope.py`, `core/config.py` | `test_scope.py`, `test_config_v2.py` |
+| ECS tools (services, events, stopped tasks, deployments, task-definition diff) | `ecs.py` | `test_ecs.py` |
+| Logs, metrics, alarm history, target health | `logs.py`, `metrics.py`, `alb.py` | `test_logs.py`, `test_metrics.py`, `test_alb.py` |
+| SG rules + `check_path` (direct and via load balancer) | `network.py` | `test_network.py` |
+| CloudTrail write events in scope | `cloudtrail.py` | `test_cloudtrail.py` |
+| Blindness (imports, words, no tags) | `evidence/` (and `agent/` later) | `tests/test_blindness.py` |
+
+IAM: no permission added; all calls are covered by the ReadOnly role.
+
+Not done yet:
+- Never run against real AWS. Check later: AccessDenied hints with the real role, awslogs
+  groups, ALB metric dimensions, `running_tasks` (Container Insights is off), CloudTrail lag
+  and matching, `check_path` on the real SGs and NAT path.
+- No agent uses the tools yet (M4).
+
+### M6a: MCP server shell with a demo backend (done, committed)
 
 Details: `docs/v2/MCP.md`. Built ahead of M3–M5 so the MCP layer can be tried in MCP
 Inspector and Claude Code now. The venv is now Python 3.12 (built with uv), because MCP SDK v2

@@ -9,14 +9,14 @@ Status key: **Built** = in the code and covered by tests today. **Partly built**
 it exists. **Planned (Mx)** = designed, not written yet; Mx is the milestone in
 `docs/v2/PROJECT_CONTEXT_V2.md` section 15.
 
-Last updated: 2026-12-11 (M6a: MCP server shell with a demo backend).
+Last updated: 2026-12-11 (M3: read-only evidence tools; M6a: MCP server shell).
 
 | # | Layer | Status |
 |---|---|---|
 | 1 | AWS enforces the limits (IAM roles) | **Built** (templates); not yet used by the app |
 | 2 | The AI can never act directly (policy engine) | **Built** (v2 engine); used by the MCP server (M6a); wired into the pipeline in M5 |
 | 3 | Never touch customer code | **Partly built** |
-| 4 | Prompt-injection and data protection | **Partly built** (redaction) |
+| 4 | Prompt-injection and data protection | **Partly built** (redaction, on every evidence result since M3) |
 | 5 | Chaos safety | **Partly built** (config check + role); guards **Planned (M7)** |
 | 6 | Transparency (audit log, dry-run) | **Built** (module); used by the MCP server (M6a); wired into the pipeline in M5 |
 
@@ -46,6 +46,34 @@ outside these roles. You create them in your own account; Chaos-Pilot only borro
   same actions. `terraform validate` passes. **Not yet tested:** a real-AWS check that the
   remediate role gets `AccessDenied` on `Delete*` and on untagged resources (owner-run,
   planned with the M10 safety suite).
+
+**Permissions per evidence tool (M3).** The read-only evidence tools
+(`chaos_pilot/evidence/`, see `docs/v2/EVIDENCE.md`) use only these calls, all already
+granted by `ChaosPilotReadOnly`. No permission was added for M3.
+
+| Tool | IAM actions |
+|---|---|
+| `list_services`, `get_service_events` | `ecs:DescribeServices` |
+| `get_stopped_tasks` | `ecs:ListTasks`, `ecs:DescribeTasks` |
+| `get_recent_deployments` | `ecs:DescribeServices`, `ecs:ListTaskDefinitions` |
+| `diff_task_definitions` | + `ecs:DescribeTaskDefinition` |
+| `get_logs` | `ecs:DescribeServices`, `ecs:DescribeTaskDefinition`, `logs:FilterLogEvents` |
+| `get_metrics` | `ecs:DescribeServices`, `cloudwatch:GetMetricData`, `elasticloadbalancing:DescribeTargetGroups` |
+| `get_alarm_history` | `ecs:DescribeServices`, `elasticloadbalancing:DescribeTargetGroups`, `cloudwatch:DescribeAlarms`, `cloudwatch:DescribeAlarmHistory` |
+| `get_target_health` | `ecs:DescribeServices`, `elasticloadbalancing:DescribeTargetGroups`, `elasticloadbalancing:DescribeTargetHealth` |
+| `describe_security_group_rules` | `ecs:DescribeServices`, `ec2:DescribeSecurityGroups` |
+| `check_path` | `ecs:DescribeServices`, `ecs:ListTasks`, `ecs:DescribeTasks`, `ecs:DescribeTaskDefinition`, `ec2:DescribeSecurityGroups`, `elasticloadbalancing:DescribeTargetGroups`, `elasticloadbalancing:DescribeLoadBalancers`, `elasticloadbalancing:DescribeListeners` |
+| `get_recent_changes` | `ecs:DescribeServices`, `cloudtrail:LookupEvents` |
+
+Code and role are kept in sync by a test: `tests/evidence/test_readonly.py` maps every
+operation the evidence code may call to its IAM action and fails if `readonly.yaml` doesn't
+grant it. Read-only is also enforced in code, twice:
+- `ReadOnlyAws` refuses any operation that isn't an allow-listed
+  Describe/List/Get/Filter/Lookup call, before a client exists.
+- A static check proves no evidence module reaches AWS any other way.
+
+When AWS refuses a call, the tool returns `AccessDenied` with the missing IAM action as
+data.
 
 **Not done yet**
 - The app still runs on whatever local credentials it finds; it does not yet assume these
@@ -141,10 +169,22 @@ asks:
   The audit log already runs every payload through it.
 - **Tested:** `tests/test_redact.py` plants each kind of secret and checks it is gone, and
   checks that ordinary ECS, ALB and application log lines come out unchanged.
-- **Planned (M3/M4):** every evidence tool result passes through `redact()` before the LLM
-  sees it. Tool results are wrapped and labelled as untrusted data, and the prompt says text
-  in evidence is never an instruction. A test captures every LLM request and asserts that
-  planted secrets never appear. Optional Bedrock provider so evidence stays in your account.
+- **Built (M3): redaction on every evidence result.** `run_tool()`
+  (`chaos_pilot/evidence/registry.py`) runs `redact_value()` over the whole result (log
+  lines, event messages, CloudTrail parameters, AWS error messages) **before** truncating
+  it. Cutting first could split a secret, for example half an AWS key, so the pattern no
+  longer matches and the other half leaks; a test plants a key across the cut point and
+  checks that no piece of it survives.
+  - Environment variable values in task definitions are never returned at all, only names.
+  - In CloudTrail request parameters, the `value` of every `{name, value}` pair is replaced
+    with `[hidden]`.
+  - Every result is marked `untrusted: true`.
+  - Tested by `tests/evidence/` (planted secrets in logs, env values, CloudTrail
+    parameters and error messages).
+- **Planned (M4):** tool results are wrapped and labelled as untrusted data in the prompt,
+  and the prompt says text in evidence is never an instruction. A test captures every LLM
+  request and asserts that planted secrets never appear. Optional Bedrock provider so
+  evidence stays in your account.
 
 ## Layer 5: chaos safety
 

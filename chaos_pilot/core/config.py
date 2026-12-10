@@ -39,6 +39,11 @@ def v2_enabled() -> bool:
 class Environment:
     name: str
     tier: str
+    # Where the services of this environment run (read by the v2 evidence tools, M3).
+    # No cluster = the environment cannot be investigated.
+    cluster: str | None = None
+    services: tuple[str, ...] = ()
+    region: str | None = None  # None = core/aws.resolved_region()
 
     @property
     def is_prod(self) -> bool:
@@ -145,11 +150,24 @@ def load_config(path: str | Path | None = None) -> ChaosPilotConfig:
             _require(name != "*", "'*' is not a valid environment name")
             spec = {} if spec is None else spec
             _require(isinstance(spec, dict), f"environments.{name} must be a mapping")
-            extra = set(spec) - {"tier"}
+            extra = set(spec) - {"tier", "cluster", "services", "region"}
             _require(not extra, f"environments.{name}: unknown key(s) {sorted(extra)}")
             tier = spec.get("tier", name if name in TIERS else None)
             _require(tier in TIERS, f"environments.{name}.tier must be one of {TIERS}")
-            environments[name] = Environment(name, tier)
+            cluster = spec.get("cluster")
+            _require(cluster is None or (isinstance(cluster, str) and cluster),
+                     f"environments.{name}.cluster must be a non-empty string")
+            region = spec.get("region")
+            _require(region is None or (isinstance(region, str) and region),
+                     f"environments.{name}.region must be a non-empty string")
+            services = _section(spec, "services", [])
+            _require(
+                isinstance(services, list)
+                and all(isinstance(s, str) and s for s in services)
+                and len(set(services)) == len(services),
+                f"environments.{name}.services must be a list of distinct non-empty strings",
+            )
+            environments[name] = Environment(name, tier, cluster, tuple(services), region)
 
     targets: list[ChaosTarget] = []
     chaos = _section(raw, "chaos", {})

@@ -48,6 +48,82 @@ D7  Scope guard: no databases, queues, multi-account support or extra integratio
 Format: date | commit | component
         What / Why / Files
 
+2026-12-11 | uncommitted | v2 M3: read-only evidence tools (chaos_pilot/evidence/)
+  What:  12 read-only tools for the M4 agent: list_services, get_service_events,
+         get_stopped_tasks, get_recent_deployments, diff_task_definitions, get_logs,
+         get_metrics, get_alarm_history, get_target_health, describe_security_group_rules,
+         check_path, get_recent_changes. Registry (@evidence_tool, Claude tool-use
+         definitions), run_tool(), Scope, ReadOnlyAws. Internal only: no MCP exposure, no
+         agent, no LLM. Details: docs/v2/EVIDENCE.md.
+  Decisions:
+  - Stubber, not moto. botocore.stub.Stubber pins the exact request parameters (proves
+    limits, windows and filters are sent), adds no dependency and matches the existing
+    tests; moto's CloudTrail/Logs filtering is shallow. Test clients have retries OFF:
+    total_max_attempts=1 (in botocore, max_attempts counts retries, so max_attempts=1 would
+    still retry once). One queued error = one call. An autouse fixture fails any test that
+    calls time.sleep, and every queued response must be used. Production clients
+    (core/aws.make_client) keep max_attempts 3. Source: project owner (retries).
+  - ReadOnlyAws allow-list (evidence/client.py). call() accepts only operations that start
+    with describe_/list_/get_/filter_/lookup_ AND are on ALLOWED_OPERATIONS (15 ops, each
+    mapped to its IAM action), else NotReadOnly before any client exists. Manual
+    NextToken pagination capped at 5 pages (no get_paginator). Enforced a second time by
+    an AST test: only client.py touches boto3/make_client, and every aws.call/aws.pages in
+    evidence/ names a literal allow-listed operation. ecs:ListServices was dropped from the
+    allow-list (unused: list_services describes the configured services directly).
+  - Bounds: integers are clamped to the schema min/max, not rejected, with a note
+    ("limit clamped from 500 to 50"). Results are capped by max_items, by max_chars in
+    total, and per string (default 1000 chars), with truncated: true and a note.
+  - Redact BEFORE truncating (owner fix). run_tool normalises to JSON, runs
+    redact_value() over the whole result, then truncates. Truncating first could cut a
+    secret (e.g. an AWS key) so the pattern misses the remaining half. Tests put a key
+    across the cut point and check that no 4+ character piece of it survives. Tools never
+    cut strings themselves.
+  - Errors are data. run_tool never raises: AWS errors become {error: {code, message,
+    hint}} (AccessDenied names the IAM action, Throttled, NotFound, AwsUnavailable,
+    AwsError), plus OutOfScope, InvalidArgument, UnknownTool, NoLogs, NoLoadBalancer,
+    NotAllowed and InternalError (details logged, not returned). Results carry
+    untrusted: true for M4.
+  - Scope: one environment's cluster, services and region, and a window fixed once from
+    a caller-supplied clock. Tools never read the wall clock. Out-of-scope services are
+    refused before any AWS call.
+  - Config: environments.<name> gains optional cluster, services (list) and region
+    (core/config.py). No cluster = the environment cannot be investigated (safe default).
+    The example config has the ShopEase clusters and services. One existing test used
+    "region" as its unknown-key example; it now uses "colour".
+  - Secrets beyond redaction: diff_task_definitions compares env values but returns only
+    names; get_recent_changes replaces the value of every {name, value} pair in CloudTrail
+    request parameters with [hidden] (the key-based redactor cannot tell that "value" is
+    sensitive).
+  - check_path: security groups only (no NACLs, routes, NAT or app config, and the result
+    says so). Two paths: direct (source egress + target ingress, by SG reference or by a
+    CIDR containing a running task IP), and via the target's load balancer (source -> LB
+    on the listener port, LB -> target on the target port). An internet-facing LB leg is
+    "unknown" because traffic from private subnets arrives from the NAT's public IP. That
+    is exactly the ShopEase shape: services call each other through the public ALB.
+  - get_alarm_history scopes alarms by dimension: the cluster, or the target groups /
+    load balancers of services in scope (a bare service name could belong to another
+    cluster). running_tasks uses ECS/ContainerInsights (off in ShopEase); the tool says so
+    when there is no data.
+  - IAM: no change. Every operation is already granted by ChaosPilotReadOnly
+    (ecs:Describe*/List*, elasticloadbalancing:Describe*, and the named logs, cloudwatch,
+    ec2 and cloudtrail actions). New test: each ALLOWED_OPERATIONS action must be matched by
+    readonly.yaml (the Terraform module is already pinned to the same list).
+  - Blindness: new tests/test_blindness.py (spec §13) for evidence/ and agent/ (once it
+    exists). No imports of scenarios/experiments/demo/chaos/eval or the MCP demo backend;
+    no hidden-class or diagnosis words (incl. memory leak, OOM) in tool names,
+    descriptions, schemas or source; no tool reads resource tags. Two docstrings were
+    reworded to avoid "inject".
+  - evidence/__init__.py stays light; evidence/tools.py loads the tools. Importing tools
+    from __init__ would be circular, because audit/log.py imports evidence.redact.
+  Bug found by tests: get_logs used NextToken, but CloudWatch Logs pages with nextToken,
+  so it only ever read one page; fixed.
+  Files: chaos_pilot/evidence/{__init__,errors,scope,client,registry,common,ecs,logs,
+         metrics,alb,network,cloudtrail,tools}.py; chaos_pilot/core/config.py;
+         chaos-pilot.example.yaml; tests/test_config_v2.py; tests/evidence/ (conftest, data,
+         test_registry, test_readonly, test_scope, test_errors, test_ecs, test_logs,
+         test_metrics, test_alb, test_network, test_cloudtrail); tests/test_blindness.py;
+         docs/v2/EVIDENCE.md; docs/v2/SECURITY.md; progress.md.
+
 2026-12-11 | uncommitted | v2 M6a: MCP server shell with a demo backend
   What:  chaos_pilot/mcp_server/: MCP server (spec §9) built before the agent (M4) and
          pipeline v2 (M5). 8 tools (investigate, get_incident, propose_fix, apply_fix,
