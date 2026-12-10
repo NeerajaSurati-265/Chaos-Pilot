@@ -1,0 +1,6 @@
+**/__pycache__
+**/*.pyc
+loadgen/results
+*.md
+Makefile
+docker-compose.yml

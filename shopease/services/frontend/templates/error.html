@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Sorry{% endblock %}
+{% block page %}error{% endblock %}
+{% block content %}
+<h1>Sorry, something went wrong on our side.</h1>
+{% if checkout %}
+<p>We couldn't complete your order right now. <strong>Your card has not been charged</strong>
+   and your cart is saved. Please try again in a few minutes.</p>
+{% else %}
+<p>This page is temporarily unavailable. Please try again in a few minutes.</p>
+{% endif %}
+{% if reference %}<p class="muted">If you contact support, mention reference
+  <code>{{ reference }}</code>.</p>{% endif %}
+<p><a class="button" href="/">Back to the shop</a></p>
+{% endblock %}

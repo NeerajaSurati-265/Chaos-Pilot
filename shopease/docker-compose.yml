@@ -1,0 +1,87 @@
+# ShopEase, local mode. Shop: http://localhost:8080 (bound to 127.0.0.1 only).
+#   docker compose up -d --build --wait      # start the 5 services
+#   docker compose --profile loadgen run --rm --no-deps loadgen   # optional: customers
+#   (--no-deps: never restart a service you stopped on purpose)
+name: shopease
+
+x-service: &service
+  restart: unless-stopped
+  healthcheck:
+    test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2)"]
+    interval: 5s
+    timeout: 3s
+    retries: 10
+    start_period: 5s
+
+x-env: &common-env
+  SERVICE_VERSION: v1.4.2
+  TIMEOUT_MS: "2000"
+  NOISE_INTERVAL_S: "45"
+
+services:
+  catalog-api:
+    <<: *service
+    image: shopease/catalog-api:v1.4.2
+    build: {context: ., dockerfile: services/catalog_api/Dockerfile}
+    environment:
+      <<: *common-env
+
+  cart-api:
+    <<: *service
+    image: shopease/cart-api:v1.4.2
+    build: {context: ., dockerfile: services/cart_api/Dockerfile}
+    environment:
+      <<: *common-env
+      # CART_TABLE unset: carts are kept in memory (DynamoDB is used on AWS).
+
+  payments-api:
+    <<: *service
+    image: shopease/payments-api:v1.4.2
+    build: {context: ., dockerfile: services/payments_api/Dockerfile}
+    environment:
+      <<: *common-env
+      # PAYMENT_PROVIDER_URL unset: the built-in simulated provider is used.
+
+  checkout-api:
+    <<: *service
+    image: shopease/checkout-api:v1.4.2
+    build: {context: ., dockerfile: services/checkout_api/Dockerfile}
+    environment:
+      <<: *common-env
+      CART_URL: http://cart-api:8000
+      PAYMENTS_URL: http://payments-api:8000
+    depends_on:
+      cart-api: {condition: service_healthy}
+      payments-api: {condition: service_healthy}
+
+  frontend:
+    <<: *service
+    image: shopease/frontend:v1.4.2
+    build: {context: ., dockerfile: services/frontend/Dockerfile}
+    environment:
+      <<: *common-env
+      CATALOG_URL: http://catalog-api:8000
+      CART_URL: http://cart-api:8000
+      CHECKOUT_URL: http://checkout-api:8000
+      FEATURE_RECOMMENDATIONS: "true"
+    ports:
+      - "127.0.0.1:8080:8000"
+    depends_on:
+      catalog-api: {condition: service_healthy}
+      cart-api: {condition: service_healthy}
+      checkout-api: {condition: service_healthy}
+
+  loadgen:
+    profiles: ["loadgen"]
+    image: shopease/loadgen:v1.4.2
+    build: {context: ., dockerfile: loadgen/Dockerfile}
+    environment:
+      TARGET_URL: http://frontend:8000
+      LOADGEN_MODE: ${LOADGEN_MODE:-steady}
+      LOADGEN_DURATION: ${LOADGEN_DURATION:-60s}
+      SUMMARY_PATH: /results/summary.json
+      HOME: /tmp
+    volumes:
+      - ./loadgen/results:/results
+    depends_on:
+      frontend: {condition: service_healthy}

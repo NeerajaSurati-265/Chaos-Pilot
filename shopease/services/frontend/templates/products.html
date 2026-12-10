@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% block title %}Products{% endblock %}
+{% block page %}products{% endblock %}
+{% block content %}
+<h1>{% if category %}{{ category | capitalize }}{% else %}All products{% endif %}</h1>
+<div class="grid">
+  {% for p in products %}
+  <div class="card">
+    <a href="/products/{{ p.id }}" data-product-id="{{ p.id }}">
+      <div class="art">{{ p.emoji }}</div>
+      <strong>{{ p.name }}</strong>
+      <div class="muted">{{ p.category | capitalize }}</div>
+      <div class="price">{{ p.price_cents | money }}</div>
+    </a>
+  </div>
+  {% else %}
+  <p class="muted">Nothing in this category right now.</p>
+  {% endfor %}
+</div>
+{% endblock %}

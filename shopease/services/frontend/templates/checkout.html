@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Checkout{% endblock %}
+{% block page %}checkout{% endblock %}
+{% block content %}
+<h1>Checkout</h1>
+{% if message %}<div class="notice" data-outcome="{{ outcome }}">{{ message }}</div>{% endif %}
+<p>{{ cart.count }} item{% if cart.count != 1 %}s{% endif %} ·
+   <span class="price">{{ cart.total_cents | money }}</span></p>
+<form method="post" action="/checkout" class="card" style="max-width: 460px">
+  <label for="email">Email for your receipt</label>
+  <input id="email" name="email" type="email" value="{{ email }}" autocomplete="email">
+  <label for="card_number">Card number</label>
+  <input id="card_number" name="card_number" inputmode="numeric" autocomplete="cc-number"
+         placeholder="4242 4242 4242 4242" required>
+  <p class="muted" style="font-size: .85rem">This is a demo shop: no real payment is taken.</p>
+  <p><button type="submit">Pay {{ cart.total_cents | money }}</button></p>
+</form>
+{% endblock %}

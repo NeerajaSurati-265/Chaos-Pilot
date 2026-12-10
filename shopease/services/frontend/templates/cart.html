@@ -1,0 +1,31 @@
+{% extends "base.html" %}
+{% block title %}Your cart{% endblock %}
+{% block page %}cart{% endblock %}
+{% block content %}
+<h1>Your cart</h1>
+{% if notice %}<div class="notice">{{ notice }}</div>{% endif %}
+{% if cart["items"] %}
+<table>
+  <tr><th>Product</th><th>Price</th><th>Qty</th><th>Subtotal</th><th></th></tr>
+  {% for item in cart["items"] %}
+  <tr>
+    <td><a href="/products/{{ item.product_id }}">{{ item.name }}</a></td>
+    <td>{{ item.price_cents | money }}</td>
+    <td>{{ item.quantity }}</td>
+    <td>{{ (item.price_cents * item.quantity) | money }}</td>
+    <td>
+      <form method="post" action="/cart/remove">
+        <input type="hidden" name="product_id" value="{{ item.product_id }}">
+        <button class="link" type="submit">Remove</button>
+      </form>
+    </td>
+  </tr>
+  {% endfor %}
+  <tr><th colspan="3">Total</th><th>{{ cart.total_cents | money }}</th><th></th></tr>
+</table>
+<p style="margin-top: 20px"><a class="button" href="/checkout">Go to checkout</a></p>
+{% else %}
+<p class="muted">Your cart is empty.</p>
+<p><a class="button" href="/products">Start shopping</a></p>
+{% endif %}
+{% endblock %}

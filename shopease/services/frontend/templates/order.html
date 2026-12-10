@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block title %}Order confirmed{% endblock %}
+{% block page %}order-success{% endblock %}
+{% block content %}
+<h1>Thank you! Your order is confirmed.</h1>
+<p>Order number <strong data-order-id="{{ order.order_id }}">{{ order.order_id }}</strong></p>
+<table>
+  <tr><th>Product</th><th>Qty</th><th>Subtotal</th></tr>
+  {% for item in order["items"] %}
+  <tr><td>{{ item.name }}</td><td>{{ item.quantity }}</td>
+      <td>{{ (item.price_cents * item.quantity) | money }}</td></tr>
+  {% endfor %}
+  <tr><th colspan="2">Total paid</th><th>{{ order.total_cents | money }}</th></tr>
+</table>
+<p style="margin-top: 20px"><a class="button" href="/products">Keep shopping</a></p>
+{% endblock %}

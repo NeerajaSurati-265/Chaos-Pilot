@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% block title %}{{ product.name }}{% endblock %}
+{% block page %}product{% endblock %}
+{% block content %}
+<div class="card" style="display: flex; gap: 28px; flex-wrap: wrap">
+  <div class="art" style="font-size: 6rem; min-width: 200px">{{ product.emoji }}</div>
+  <div style="flex: 1; min-width: 240px">
+    <h1>{{ product.name }}</h1>
+    <p>{{ product.description }}</p>
+    <p class="price" style="font-size: 1.3rem">{{ product.price_cents | money }}</p>
+    <form method="post" action="/cart/add">
+      <input type="hidden" name="product_id" value="{{ product.id }}">
+      <label for="quantity">Quantity</label>
+      <input id="quantity" name="quantity" type="number" min="1" max="10" value="1" style="max-width: 90px">
+      <p><button type="submit">Add to cart</button></p>
+    </form>
+  </div>
+</div>
+{% if related %}
+<h2>You may also like</h2>
+<div class="grid" data-section="recommendations">
+  {% for p in related %}
+  <div class="card">
+    <a href="/products/{{ p.id }}">
+      <div class="art">{{ p.emoji }}</div>
+      <strong>{{ p.name }}</strong>
+      <div class="price">{{ p.price_cents | money }}</div>
+    </a>
+  </div>
+  {% endfor %}
+</div>
+{% endif %}
+{% endblock %}

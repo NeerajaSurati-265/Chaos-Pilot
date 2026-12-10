@@ -48,6 +48,46 @@ D7  Scope guard: no databases, queues, multi-account support or extra integratio
 Format: date | commit | component
         What / Why / Files
 
+2026-12-05 | uncommitted | v2 M2: ShopEase workload (services, loadgen, compose, Terraform)
+  What:  shopease/: five FastAPI services (frontend, catalog-api, cart-api, checkout-api,
+         payments-api) sharing shopease/common/ (env-only config that fails fast, JSON logs
+         with ts/level/service/version/request_id/route/method/status/latency_ms/error/msg,
+         X-Request-ID propagation, /health/live + deep /health, harmless background log
+         lines). Each has a python:3.11-slim Dockerfile running as uid 10001. APIs live
+         under /api/<name>/ and also answer /api/<name>/health/live so ALB path rules reach
+         them. Frontend: Jinja pages, friendly 503 error page with the request id, declined
+         cards re-render checkout. Payments: built-in fake (Luhn, ...0002 declines, amount
+         limit, 50-150 ms) or PAYMENT_PROVIDER_URL. Cart: in memory, DynamoDB if CART_TABLE.
+         loadgen/: Locust shoppers + low-weight crawler, steady (3) and peak (30) modes,
+         summary.json with customer-visible failures per step. docker-compose.yml (frontend
+         on 127.0.0.1:8080, healthchecks, depends_on healthy, loadgen profile), Makefile
+         (up/down/logs/ps/smoke/loadgen-*), scripts/smoke_order.py, scripts/push_images.sh.
+         terraform/shopease/ module (one per env): ECR per service, Fargate Spot cluster,
+         1 x 256/512 task per service, ALB (frontend default, /api/* rules limited to the
+         NAT instance IP), target groups, log group per service (7 days), awslogs on every
+         task, DynamoDB on-demand cart table, tags env/app=shopease/chaos-pilot:managed=true.
+         terraform/budget/ ($5 monthly, email). Root shopease.tf/budget.tf added alongside
+         the existing resources; nothing is created unless shopease_envs / budget email set.
+  Why:   PROJECT_CONTEXT_V2 section 8: a realistic workload for later milestones to
+         investigate, with names that give nothing away (rule 14).
+  Choices made without the owner (autonomous run):
+         - Target group health path is /health/live, not /health: a deep check would get
+           every caller's tasks replaced when one dependency is down. Variable can switch it.
+         - Service-to-service calls go through the ALB (no Cloud Map); /api/* rules are
+           restricted by source_ip to the NAT instance public IP.
+         - ECR repos are per env and force_delete; deployment circuit breaker off.
+         - Locust event hooks use init/quitting (not test_start/test_stop) to keep the
+           forbidden-word scan strict; compose's healthcheck key is the one allowed phrase.
+         - Loadgen make targets use --no-deps so a stopped service is not restarted.
+         - jinja2==3.1.6 added to requirements-dev.txt (and .venv) for the frontend tests.
+  Limits: Terraform only fmt/init -backend=false/validate; never planned or applied. NAT IP
+         change needs a re-apply. Orders live in checkout-api memory. Container Insights off.
+  Files: shopease/** (new), terraform/shopease/*.tf, terraform/budget/main.tf,
+         terraform/shopease.tf, terraform/budget.tf (new), tests/shopease/** (new),
+         .gitignore, requirements-dev.txt, decisions.txt, progress.md, docs/v2/M2_REPORT.md.
+  Tests: 552 -> 741 passing (189 new in tests/shopease/). Docker: smoke order placed; 60 s
+         steady load 274 requests, 23 orders, 0 customer-visible failures.
+
 2026-12-05 | uncommitted | v2 M0 + M1: feature flag, config, safety foundation
   What:  M0. CHAOS_PILOT_V2 flag (default off) and chaos_pilot/core/config.py: optional
          chaos-pilot.yaml (environments + tier, chaos.targets, blast_radius, policy_rules,

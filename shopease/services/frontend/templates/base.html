@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}ShopEase{% endblock %} · ShopEase</title>
+  <style>
+    :root { --ink: #1f2933; --muted: #616e7c; --line: #e4e7eb; --brand: #0b7a75; --bg: #f8faf9; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+    header { background: #fff; border-bottom: 1px solid var(--line); }
+    .bar { max-width: 960px; margin: 0 auto; padding: 14px 20px; display: flex; align-items: center; gap: 24px; }
+    .logo { font-weight: 700; font-size: 1.25rem; color: var(--brand); text-decoration: none; }
+    nav a { color: var(--ink); text-decoration: none; margin-right: 16px; }
+    nav a:hover { color: var(--brand); }
+    .cart-link { margin-left: auto; }
+    main { max-width: 960px; margin: 0 auto; padding: 28px 20px 60px; }
+    h1 { font-size: 1.6rem; margin: 0 0 18px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 18px; }
+    .card { background: #fff; border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+    .card a { color: inherit; text-decoration: none; }
+    .art { font-size: 3rem; text-align: center; padding: 14px 0; }
+    .price { font-weight: 600; color: var(--brand); }
+    .muted { color: var(--muted); }
+    button, .button { background: var(--brand); color: #fff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 1rem; cursor: pointer; text-decoration: none; display: inline-block; }
+    button.link { background: none; color: var(--muted); padding: 0; font-size: .9rem; text-decoration: underline; }
+    table { width: 100%; border-collapse: collapse; background: #fff; }
+    td, th { padding: 10px; border-bottom: 1px solid var(--line); text-align: left; }
+    input { padding: 9px; border: 1px solid var(--line); border-radius: 6px; font-size: 1rem; width: 100%; max-width: 360px; }
+    label { display: block; margin: 12px 0 4px; }
+    .notice { background: #fff4e5; border: 1px solid #f7c46c; border-radius: 8px; padding: 12px 14px; margin-bottom: 18px; }
+    footer { text-align: center; color: var(--muted); font-size: .85rem; padding: 20px; }
+  </style>
+</head>
+<body data-page="{% block page %}shop{% endblock %}">
+  <header>
+    <div class="bar">
+      <a class="logo" href="/">ShopEase</a>
+      <nav>
+        <a href="/products">All products</a>
+        <a href="/products?category=kitchen">Kitchen</a>
+        <a href="/products?category=tech">Tech</a>
+      </nav>
+      <a class="cart-link" href="/cart">Cart{% if cart_count %} ({{ cart_count }}){% endif %}</a>
+    </div>
+  </header>
+  <main>
+    {% block content %}{% endblock %}
+  </main>
+  <footer>ShopEase · a small demo shop · nothing here is for sale</footer>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{% extends "base.html" %}
+{% block title %}Home{% endblock %}
+{% block page %}home{% endblock %}
+{% block content %}
+<h1>Good things for everyday life</h1>
+<p class="muted">Free shipping on every order. Returns within 30 days.</p>
+<div class="grid">
+  {% for p in products %}
+  <div class="card">
+    <a href="/products/{{ p.id }}">
+      <div class="art">{{ p.emoji }}</div>
+      <strong>{{ p.name }}</strong>
+      <div class="price">{{ p.price_cents | money }}</div>
+    </a>
+  </div>
+  {% endfor %}
+</div>
+<p style="margin-top: 24px"><a class="button" href="/products">Browse all products</a></p>
+{% endblock %}
