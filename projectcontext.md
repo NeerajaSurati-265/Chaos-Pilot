@@ -126,7 +126,20 @@ git status && git diff --stat && git diff
 ```
 
 - Use the repo's own `.venv` (it has pytest). The separate `.env/` virtualenv does not.
-- New git worktrees have no `.venv`; create one and install requirements there.
+- `.venv` is **Python 3.12**, built with [uv](https://docs.astral.sh/uv/) (since v2 M6a,
+  11 Dec 2026: the MCP SDK v2 needs Python 3.11+, and the system Python here is 3.10).
+  To rebuild it, or to create one in a new git worktree:
+
+  ```bash
+  uv python install 3.12
+  uv venv --python 3.12 .venv
+  uv pip install --python .venv/bin/python -r requirements-dev.txt
+  ```
+
+  The old 3.10 venv may still exist as `.venv-py310` (gitignored); it is not used.
+- MCP server (v2): `CHAOS_PILOT_V2=true .venv/bin/python -m chaos_pilot.mcp_server.server`
+  (stdio). Approvals: `.venv/bin/python -m chaos_pilot.mcp_server.approve_cli list`.
+  See `docs/v2/MCP.md`.
 
 ---
 

@@ -1,4 +1,5 @@
-# Pinned to versions verified together (290 tests passing, Python 3.10). Bump deliberately.
+# Pinned to versions verified together (Python 3.12 venv built with uv; 741 tests passing
+# before v2 M6a). mcp 2.x (MCP Python SDK v2) needs Python 3.11+. Bump deliberately.
 fastapi==0.162.5
 starlette==1.7.0
 pydantic==2.14.4
@@ -6,3 +7,4 @@ uvicorn[standard]==0.54.0
 boto3==1.44.17
 anthropic==2.16.0
 PyYAML==6.0.3
+mcp==2.3.0

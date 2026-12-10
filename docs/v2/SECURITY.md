@@ -9,16 +9,16 @@ Status key: **Built** = in the code and covered by tests today. **Partly built**
 it exists. **Planned (Mx)** = designed, not written yet; Mx is the milestone in
 `docs/v2/PROJECT_CONTEXT_V2.md` section 15.
 
-Last updated: 2026-12-05 (end of M1).
+Last updated: 2026-12-11 (M6a: MCP server shell with a demo backend).
 
 | # | Layer | Status |
 |---|---|---|
 | 1 | AWS enforces the limits (IAM roles) | **Built** (templates); not yet used by the app |
-| 2 | The AI can never act directly (policy engine) | **Built** (v2 engine); wired into the pipeline in M5 |
+| 2 | The AI can never act directly (policy engine) | **Built** (v2 engine); used by the MCP server (M6a); wired into the pipeline in M5 |
 | 3 | Never touch customer code | **Partly built** |
 | 4 | Prompt-injection and data protection | **Partly built** (redaction) |
 | 5 | Chaos safety | **Partly built** (config check + role); guards **Planned (M7)** |
-| 6 | Transparency (audit log, dry-run) | **Built** (module); wired into the pipeline in M5 |
+| 6 | Transparency (audit log, dry-run) | **Built** (module); used by the MCP server (M6a); wired into the pipeline in M5 |
 
 ---
 
@@ -91,6 +91,37 @@ Chaos-Pilot starts. It refuses to start rather than run with an unsafe rule.
   pipeline (**M5**). The action history used for the blast radius is in memory, so a restart
   resets it.
 
+**MCP server (M6a).** The MCP server (`chaos_pilot/mcp_server/`, details in
+`docs/v2/MCP.md`) runs these checks itself, on the server, before every changing call
+(`apply_fix`, `run_regression_tests`, `run_chaos_experiment`), whatever the MCP client
+asks:
+
+1. Kill switch engaged → refused, nothing runs.
+2. Policy v2 for `(action, target, env)`. DENY → `denied`. Chaos and regression runs are
+   not remediation actions: instead of policy they need a known fault and a target listed
+   in `chaos.targets` in a staging/sandbox environment, and they **always** need approval.
+3. Dry-run → returns the exact planned call; nothing runs and no approval is used.
+4. **Human approval.** Without an approval value, the server only creates a pending
+   request. **Only a human can approve it**, outside the MCP conversation (today
+   `python -m chaos_pilot.mcp_server.approve_cli approve <id>`, the dashboard in M5). No MCP
+   tool can issue, list or return an approval value. The value is random
+   (`secrets.token_urlsafe(32)`), used once, expires after 15 minutes, and is stored only
+   as a sha256 hash. It is bound to the **whole planned call** (incident, action, target,
+   env, parameters, API call), so it cannot be reused for a different incident, action or
+   changed proposal.
+5. Kill switch, plan and policy are re-checked right before the call. Only then does the
+   backend run, and the executed action counts towards the blast radius.
+
+- **Tested:** `tests/test_mcp_server.py` and `tests/test_mcp_approvals.py` cover no
+  approval → pending request and nothing run; valid approval → runs once, reuse refused;
+  expired, other incident, other action, changed proposal and garbage values refused; kill
+  switch before and during a call; policy DENY (non-allow-listed action, scale too high,
+  blast radius used up); chaos on prod or unlisted targets refused; dry-run; and two
+  processes racing to use one approval (exactly one wins).
+- **Not done yet:** the backend is a scripted demo (nothing real is changed). The MCP
+  server's kill switch is its own in-memory switch, so the dashboard's switch does not
+  reach it yet (M5).
+
 ## Layer 3: never touch customer code
 
 - Chaos-Pilot has no git integration and no code or IaC editing. It may *suggest* a diff
@@ -145,6 +176,14 @@ Chaos-Pilot starts. It refuses to start rather than run with an unsafe rule.
 - **Tested:** `tests/test_audit_log.py` checks that the log is append-only, that tampering
   is detected, that redaction happens on disk, and that dry-run makes no call (a stubbed AWS
   client with no responses proves it).
+- **Built (M6a):** the MCP server writes one `mcp_tool_call` event for every tool call:
+  the tool, its arguments (redacted), the result status, whether an approval was requested
+  or used, the policy verdict and any refusal reason. Executed and dry-run calls also get
+  the `action_executed`/`action_result` or `action_dry_run` events from `perform()`.
+  Approving or rejecting a request writes an `approval` event (who, when). **An approval
+  value is never logged:** arguments are recorded with `approval_token_provided: true/false`
+  in its place, and a test checks that the value appears nowhere in the log file.
+  `audit://recent` shows the last 50 entries to MCP clients.
 - **Not done yet (M4/M5):** the pipeline does not write to the audit log yet. Tool calls
   and LLM request summaries will be added with the agent, and approvals and executed actions
   with the v2 pipeline. The audit log page in the dashboard is also still to come.

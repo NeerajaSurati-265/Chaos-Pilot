@@ -1,5 +1,7 @@
 # Python
 .venv/
+# Old venvs kept as backups (e.g. .venv-py310 from the 3.10 → 3.12 switch)
+.venv-*/
 __pycache__/
 *.pyc
 .pytest_cache/
@@ -31,3 +33,5 @@ chaos-pilot.yaml
 
 # ShopEase load generator output
 shopease/loadgen/results/
+.chaos-pilot/
+.venv-*/

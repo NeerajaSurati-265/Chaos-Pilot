@@ -1,5 +1,14 @@
 import pytest
 
+# PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 (projectcontext.md §5) stops anyio's plugin from loading
+# itself; the MCP tests (async, in-memory client) need it. Module name, not the package.
+pytest_plugins = ["anyio.pytest_plugin"]
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
 
 @pytest.fixture(autouse=True)
 def fake_aws_environment(monkeypatch):

@@ -81,14 +81,23 @@ terraform apply -var "app_image=$REPO:1" -var "health_check_path=/health"
 
 ## Running the API locally
 
-Requires **Python 3.10 or newer** (`python3 --version`; the macOS system Python 3.9 will not work).
+Requires **Python 3.11 or newer** (the MCP SDK v2 needs it). The pins in
+`requirements.txt` are verified on **Python 3.12**. The easiest way to get the same venv is
+[uv](https://docs.astral.sh/uv/getting-started/installation/), which downloads Python 3.12
+for you even if your system Python is older:
 
 ```bash
-python3 -m venv .venv
+uv python install 3.12
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python -r requirements-dev.txt
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
-pip install -r requirements-dev.txt
 python -m uvicorn app.main:app --reload
 ```
+
+Without uv, any Python 3.11+ works:
+`python3.12 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt`.
+
+The v2 MCP server (demo backend for now) is described in [docs/v2/MCP.md](docs/v2/MCP.md).
 
 The app uses your normal AWS credentials (`AWS_PROFILE` or environment variables). With no region configured it uses `ap-south-1`, the Terraform default.
 

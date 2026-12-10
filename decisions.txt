@@ -3,7 +3,7 @@ Running log of changes and design decisions. Plain text, lines under 100 charact
 Rule: every code change or design decision adds an entry here in the same change.
 Sources: README.md, git history, and the code in chaos_pilot/, app/ and tests/.
 Anything not backed by those is marked "source: project owner" or listed under OPEN QUESTIONS.
-Last updated: 2026-12-05
+Last updated: 2026-12-11
 
 
 1. FROZEN MVP DECISIONS
@@ -47,6 +47,73 @@ D7  Scope guard: no databases, queues, multi-account support or extra integratio
 ------------------------------------------------------------------------------------------------
 Format: date | commit | component
         What / Why / Files
+
+2026-12-11 | uncommitted | v2 M6a: MCP server shell with a demo backend
+  What:  chaos_pilot/mcp_server/: MCP server (spec §9) built before the agent (M4) and
+         pipeline v2 (M5). 8 tools (investigate, get_incident, propose_fix, apply_fix,
+         verify_recovery, list_regression_tests, run_regression_tests, run_chaos_experiment),
+         resources incident://{id}, postmortem://{id}, audit://recent (last 50). Pydantic
+         results (structured_content), each with backend="demo". stdio only;
+         `python -m chaos_pilot.mcp_server.server`; refuses to start (exit 2, stderr) unless
+         CHAOS_PILOT_V2=true; never writes to stdout.
+  Decisions:
+  - SDK + Python. MCP Python SDK v2 (mcp==2.3.0; MCPServer, ToolError, ToolAnnotations),
+    not v1 FastMCP. It needs Python 3.11+, and .venv was 3.10 (the only system Python).
+    Owner chose: rebuild .venv with uv on Python 3.12 (`uv python install 3.12`,
+    `uv venv --python 3.12 .venv`, `uv pip install -r requirements-dev.txt`). The old venv
+    is kept as .venv-py310 (gitignored via .venv-*/). All 741 existing tests passed on 3.12
+    before any M6a code. Pins unchanged; mcp==2.3.0 added. Source: project owner.
+  - Service interface + demo backend. The MCP layer talks to a ChaosPilotService Protocol
+    (service.py). Only implementation today: DemoService, which is scripted and deterministic
+    (sequential ids, fixed clock, no sleeps, no AWS, no LLM), with 3 ShopEase stories
+    (payments-api exit 137 after a deploy -> rollback in prod; checkout-api CPU-bound at peak
+    -> scale up in staging; traffic spike -> no_fault_found) plus a "nothing found" fallback.
+    It imports only mcp_server.models/service. M4/M5 replace it; the tools do not change.
+  - Guards in the MCP layer, using the M1 code (no second allow-list). Order for apply_fix:
+    kill switch (ToolError) -> policy v2 decide(action, target, env, diagnosis from the
+    findings) -> dry-run -> approval -> re-check kill switch + plan + policy -> consume ->
+    backend via audit.perform() -> ActionHistory.record_executed(). AUTO only where
+    rules.yaml allows it (policy v2 never allows it in prod).
+  - Chaos and regression runs skip policy v2: it only knows the 4 remediation actions and
+    would DENY them, and adding them to ALLOWED_ACTIONS would widen the remediation
+    allow-list. Instead: the fault must be one the backend lists (demo: stop_task,
+    add_latency; anything else -> ToolError before any request is created), every target
+    must be in chaos.targets with a staging/sandbox env, and approval is ALWAYS required.
+    They do not count towards the remediation blast radius.
+  - Dry-run (config dry_run / CHAOS_PILOT_DRY_RUN): status "dry_run" with the planned call,
+    recorded as action_dry_run. Checked after policy and before approval, so no request is
+    created, no approval is used and the backend is not called. Source: project owner.
+  - File-backed approvals (approvals.py). Values come from secrets.token_urlsafe(32); only
+    the sha256 is stored. Single use. A pending request expires 15 min after creation; an
+    approved value expires 15 min after approval (ttl configurable). Bound to a sha256 of
+    the canonical JSON of the whole planned call (incident, action, service, cluster, env,
+    params, API call; for chaos: fault, env, service, call; for regression: service and
+    test ids), so a changed proposal no longer matches (owner addition). Stored in
+    <data_dir>/approvals.json (mode 0600) with an fcntl lock on approvals.lock and
+    temp-file + os.replace writes, because the server and the CLI are separate processes.
+    A refused call (kill switch, other binding) does not use up the value.
+  - No MCP tool issues, lists or returns approvals. approve_cli.py (list/approve/reject) is
+    the owner's stand-in for the dashboard; it prints the value once in the terminal.
+    ApprovalStore.approve()/reject() write an "approval" audit event (OS user, time,
+    request id, binding hash) so the dashboard (M5) gets the same trail.
+  - Audit: one new EventType, MCP_TOOL_CALL ("mcp_tool_call"), kept apart from TOOL_CALL
+    (reserved for the M4 agent's internal tools). One event per tool call. Arguments are
+    redacted by the audit log, and approval_token is replaced by approval_token_provided,
+    because redact_value would not catch it: its key regex fullmatches "token", not
+    "approval_token". Tests check that the value never reaches the log, approvals.json,
+    or any tool/resource output.
+  - tests/conftest.py loads the anyio pytest plugin explicitly
+    (pytest_plugins = ["anyio.pytest_plugin"], the module, not the "anyio" package),
+    because PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 stops it from loading itself. Adds an
+    anyio_backend fixture returning "asyncio".
+  - Known limit: the MCP server's kill switch is its own in-memory KillSwitch, so the
+    dashboard's switch (another process) does not reach it. Shared state comes with M5.
+  Files: chaos_pilot/mcp_server/{__init__,models,service,demo_backend,approvals,guards,
+         server,approve_cli}.py; chaos_pilot/audit/log.py (+MCP_TOOL_CALL);
+         requirements.txt (mcp==2.3.0, header); tests/conftest.py; tests/mcp_helpers.py;
+         tests/test_mcp_server.py, test_mcp_approvals.py, test_mcp_blindness.py (64 tests);
+         docs/v2/MCP.md; docs/v2/SECURITY.md; projectcontext.md §5 and README setup (venv via
+         uv on 3.12); progress.md; .gitignore (.venv-*/).
 
 2026-12-05 | uncommitted | v2 M2: ShopEase workload (services, loadgen, compose, Terraform)
   What:  shopease/: five FastAPI services (frontend, catalog-api, cart-api, checkout-api,

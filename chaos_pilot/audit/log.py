@@ -38,6 +38,8 @@ class EventType(str, Enum):
     # Reserved for M4 (investigation agent).
     TOOL_CALL = "tool_call"
     LLM_REQUEST = "llm_request"
+    # One per call from an MCP client (v2 M6a), kept apart from the agent's internal tool calls.
+    MCP_TOOL_CALL = "mcp_tool_call"
 
 
 class AuditLogCorrupt(Exception):

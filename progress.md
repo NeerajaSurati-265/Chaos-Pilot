@@ -1,8 +1,9 @@
 # Chaos-Pilot: Progress
 
-Last updated: 2026-12-05. Sources: `decisions.txt`, `projectcontext.md`,
+Last updated: 2026-12-11. Sources: `decisions.txt`, `projectcontext.md`,
 `docs/v2/PROJECT_CONTEXT_V2.md`, git history.
-Tests: **741 passing** (mocked AWS only; 552 before v2 M2, 324 before v2 M0/M1).
+Tests: **805 passing** on Python 3.12 (mocked AWS only; 741 before v2 M6a, 552 before v2 M2,
+324 before v2 M0/M1).
 
 ## Workflow status
 
@@ -137,7 +138,8 @@ unset or false.
 | M0 Prep | Done, not yet committed |
 | M1 Safety foundation | Done, not yet committed |
 | M2 ShopEase workload | Done, not yet committed |
-| M3–M11 | Not started |
+| M6a MCP shell (demo backend) | Done, not yet committed |
+| M3–M5, M6 (real backend), M7–M11 | Not started |
 
 ### M0: Prep (done, not yet committed)
 
@@ -197,6 +199,27 @@ Not done yet:
 - Terraform never planned or applied; images never pushed to ECR.
 - The AWS path (ALB routing, NAT source IP rule, DynamoDB cart) is untested against AWS.
 - Orders are kept in checkout-api memory.
+
+### M6a: MCP server shell with a demo backend (done, not yet committed)
+
+Details: `docs/v2/MCP.md`. Built ahead of M3–M5 so the MCP layer can be tried in MCP
+Inspector and Claude Code now. The venv is now Python 3.12 (built with uv), because MCP SDK v2
+needs 3.11 or newer.
+
+| Piece | Where | Tested by |
+|---|---|---|
+| 8 tools + 3 resources, structured results, stdio `main()` (v2 flag required) | `chaos_pilot/mcp_server/server.py`, `models.py` | `test_mcp_server.py` |
+| `ChaosPilotService` Protocol + scripted `DemoService` (no AWS/LLM) | `service.py`, `demo_backend.py` | `test_mcp_server.py` |
+| Guards: kill switch → policy v2 / chaos targets → dry-run → approval → re-check → run | `guards.py` | `test_mcp_server.py`, `test_mcp_approvals.py` |
+| Human-issued approvals (hash only, single use, 15 min, bound to the full planned call) + approve CLI | `approvals.py`, `approve_cli.py` | `test_mcp_approvals.py` |
+| One audit event per tool call; approval value never logged | `server.py`, `audit/log.py` (+`MCP_TOOL_CALL`) | `test_mcp_approvals.py` |
+| Blindness: no hidden-class words or forbidden imports | whole package | `test_mcp_blindness.py` |
+
+Not done yet:
+- The backend is the demo one; nothing real is read or changed. Rehearsal is `not_run`.
+- The server's kill switch lives in memory in its own process; the dashboard's switch does
+  not reach it (M5).
+- Not yet tried by the owner in MCP Inspector or Claude Code (manual checks in `docs/v2/MCP.md`).
 
 ## Scenarios
 

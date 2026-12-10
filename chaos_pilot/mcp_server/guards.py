@@ -1,0 +1,259 @@
+"""Server-side checks that run before any changing MCP call, every time.
+
+apply_fix, in order:
+  1. kill switch engaged                          -> ToolError, nothing runs
+  2. policy v2 decide(action, target, env, diag)  -> DENY/ESCALATE: status "denied"
+  3. dry-run mode                                 -> status "dry_run" with the planned call;
+                                                     no approval requested or consumed
+  4. approval: none -> pending request, status "awaiting_approval" (AUTO skips this, and
+     only rules.yaml can make an action AUTO, never in prod). Invalid, expired, used,
+     rejected or issued for a different planned call -> ToolError
+  5. re-check 1 and 2, and that the backend's plan is still the one approved
+  6. consume the approval, call the backend through audit.perform(), record the executed
+     action in the policy's ActionHistory (blast radius)
+
+run_chaos_experiment and run_regression_tests use the same steps, with two differences:
+the fault must be one the backend knows and every target must be a configured chaos target
+in a staging/sandbox environment (step 2), and approval is *always* required. Policy v2 is
+not consulted for them because it only knows the four remediation actions (it would DENY
+everything else); they are not remediation and never count towards its blast radius.
+"""
+from chaos_pilot.audit.log import PlannedCall, perform
+from chaos_pilot.incidents.models import Decision, Diagnosis
+from chaos_pilot.mcp_server.approvals import ApprovalError, ApprovalStore, binding_hash
+from chaos_pilot.mcp_server.models import ActionResult, CallPreview, FixPlan, PolicyVerdict
+from chaos_pilot.mcp_server.service import ChaosPilotService
+from chaos_pilot.policy.v2 import ProposedAction, Target
+from mcp.server.mcpserver.exceptions import ToolError
+
+APPROVE_COMMAND = "python -m chaos_pilot.mcp_server.approve_cli approve {request_id}"
+ACTOR = "mcp_server"
+CHAOS_TIERS = ("staging", "sandbox")
+
+
+def fix_binding(plan: FixPlan) -> dict:
+    """Everything an apply_fix approval covers."""
+    return {
+        "kind": "apply_fix",
+        "incident_id": plan.incident_id,
+        "action": plan.action,
+        "service": plan.service,
+        "cluster": plan.cluster,
+        "env": plan.env,
+        "params": plan.params,
+        "call": plan.call.model_dump(),
+    }
+
+
+def _verdict(decision) -> PolicyVerdict:
+    return PolicyVerdict(decision=decision.decision.value, reasons=list(decision.reasons))
+
+
+class Guards:
+    def __init__(self, service: ChaosPilotService, safety, kill_switch, approvals: ApprovalStore):
+        self.service = service
+        self.config = safety.config
+        self.policy = safety.policy
+        self.history = safety.history
+        self.audit = safety.audit
+        self.kill_switch = kill_switch
+        self.approvals = approvals
+
+    # ---- shared steps ----------------------------------------------------------------------
+
+    def check_kill_switch(self) -> None:
+        if self.kill_switch.engaged:
+            raise ToolError(
+                f"Kill switch is engaged ({self.kill_switch.reason}). Nothing was run. "
+                "A human must release it first."
+            )
+
+    def policy_decision(self, plan: FixPlan):
+        diagnosis = Diagnosis(
+            likely_cause=plan.root_cause,
+            confidence=plan.confidence,
+            explanation=plan.rationale,
+            recommended_action=plan.action,
+            investigator=self.service.name,
+        )
+        return self.policy.decide(
+            ProposedAction(plan.action, dict(plan.params)),
+            Target(plan.service, plan.incident_id, plan.cluster),
+            plan.env,
+            diagnosis,
+        )
+
+    def _awaiting(self, base: dict, binding: dict, summary: str) -> ActionResult:
+        req = self.approvals.request(binding, summary)
+        return ActionResult(
+            status="awaiting_approval",
+            request_id=req.request_id,
+            expires_at=req.expires_at,
+            approve_command=APPROVE_COMMAND.format(request_id=req.request_id),
+            detail=(
+                f"Approval needed for: {summary}. A human must approve request "
+                f"{req.request_id} outside this chat; call again with the approval value "
+                f"they give you. The request expires at {req.expires_at}."
+            ),
+            **base,
+        )
+
+    def _dry_run(self, base: dict, call: CallPreview, incident_id: str | None) -> ActionResult:
+        perform(
+            self.audit, PlannedCall(call.service, call.operation, dict(call.params)),
+            lambda: None, dry_run=True, actor=ACTOR, incident_id=incident_id,
+        )
+        return ActionResult(
+            status="dry_run", planned_call=call,
+            detail="Dry-run mode: this is the call that would be made. Nothing was run.",
+            **base,
+        )
+
+    def _check_approval(self, token: str, binding: dict) -> None:
+        try:
+            self.approvals.check(token, binding)
+        except ApprovalError as exc:
+            raise ToolError(f"Approval refused: {exc}. Nothing was run.") from exc
+
+    def _consume(self, token: str, binding: dict) -> None:
+        try:
+            self.approvals.consume(token, binding)
+        except ApprovalError as exc:
+            raise ToolError(f"Approval refused: {exc}. Nothing was run.") from exc
+
+    def _execute(self, call: CallPreview, invoke, incident_id: str | None):
+        return perform(
+            self.audit, PlannedCall(call.service, call.operation, dict(call.params)),
+            invoke, dry_run=False, actor=ACTOR, incident_id=incident_id,
+        )
+
+    # ---- apply_fix ---------------------------------------------------------------------------
+
+    def apply_fix(self, incident_id: str, approval_token: str | None) -> ActionResult:
+        self.check_kill_switch()
+        plan = self.service.plan_fix(incident_id)
+        decision = self.policy_decision(plan)
+        base = dict(
+            tool="apply_fix", incident_id=incident_id, target=plan.service, env=plan.env,
+            action=plan.action, policy=_verdict(decision), backend=self.service.name,
+        )
+        if decision.decision in (Decision.DENY, Decision.ESCALATE):
+            return ActionResult(status="denied", reasons=list(decision.reasons),
+                                detail="Policy refused this action. Nothing was run.", **base)
+        if decision.decision not in (Decision.AUTO, Decision.HUMAN_APPROVAL):
+            raise ToolError(f"Unexpected policy decision {decision.decision!r}. Nothing was run.")
+
+        binding = fix_binding(plan)
+        if self.config.dry_run:
+            return self._dry_run(base, plan.call, incident_id)
+
+        needs_approval = decision.decision is Decision.HUMAN_APPROVAL
+        if needs_approval and approval_token is None:
+            summary = f"{plan.action} on {plan.service} in {plan.env} for incident {incident_id}"
+            return self._awaiting(base, binding, summary)
+        if approval_token is not None:
+            self._check_approval(approval_token, binding)
+
+        # Re-check right before acting: kill switch, the plan itself, then policy.
+        self.check_kill_switch()
+        latest = self.service.plan_fix(incident_id)
+        if binding_hash(fix_binding(latest)) != binding_hash(binding):
+            raise ToolError("The proposed fix changed during this call. Nothing was run.")
+        recheck = self.policy_decision(latest)
+        if recheck.decision is not decision.decision:
+            if recheck.decision in (Decision.DENY, Decision.ESCALATE):
+                base["policy"] = _verdict(recheck)
+                return ActionResult(status="denied", reasons=list(recheck.reasons),
+                                    detail="Policy refused this action on re-check. Nothing was run.",
+                                    **base)
+            if recheck.decision is Decision.HUMAN_APPROVAL and approval_token is None:
+                raise ToolError("Policy now requires human approval. Call apply_fix again.")
+
+        if approval_token is not None:
+            self._consume(approval_token, binding)
+        detail = self._execute(plan.call, lambda: self.service.apply_fix(plan), incident_id)
+        self.history.record_executed(plan.incident_id, plan.service, plan.action)
+        return ActionResult(status="executed", planned_call=plan.call, detail=str(detail), **base)
+
+    # ---- chaos and regression ----------------------------------------------------------------
+
+    def chaos_target(self, target: str) -> tuple[str, str]:
+        """Resolve 'env/service' or a bare service to a configured staging/sandbox target."""
+        configured = {(t.env, t.service) for t in self.config.chaos_targets}
+        listed = ", ".join(f"{e}/{s}" for e, s in sorted(configured)) or "none configured"
+        refusal = (f"Refused: '{target}' is not a configured staging/sandbox chaos target "
+                   f"(configured: {listed}). Nothing was run.")
+        target = (target or "").strip()
+        if "/" in target:
+            env, service = target.split("/", 1)
+        else:
+            matches = [(e, s) for e, s in configured if s == target]
+            if len(matches) > 1:
+                raise ToolError(f"'{target}' is configured in several environments; "
+                                f"use env/service, one of: {listed}")
+            if not matches:
+                raise ToolError(refusal)
+            env, service = matches[0]
+        environment = self.config.environments.get(env)
+        if (env, service) not in configured or environment is None or environment.is_prod \
+                or environment.tier not in CHAOS_TIERS:
+            raise ToolError(refusal)
+        return env, service
+
+    def _always_approved_run(self, base, binding, summary, call, invoke, token):
+        if self.config.dry_run:
+            return self._dry_run(base, call, None)
+        if token is None:
+            return self._awaiting(base, binding, summary)
+        self._check_approval(token, binding)
+        self.check_kill_switch()
+        self._consume(token, binding)
+        return self._execute(call, invoke, None)
+
+    def run_chaos_experiment(self, fault: str, target: str, approval_token: str | None) -> ActionResult:
+        self.check_kill_switch()
+        known = self.service.chaos_faults()
+        if fault not in known:
+            raise ToolError(f"Unknown fault '{fault}'. Known faults: {', '.join(known)}. "
+                            "Nothing was run.")
+        env, service = self.chaos_target(target)
+        call = self.service.plan_chaos(fault, env, service)
+        base = dict(tool="run_chaos_experiment", target=service, env=env, action=fault,
+                    backend=self.service.name)
+        binding = {"kind": "run_chaos_experiment", "fault": fault, "env": env,
+                   "service": service, "call": call.model_dump()}
+        summary = f"chaos experiment {fault} on {service} in {env}"
+        outcome = self._always_approved_run(
+            base, binding, summary, call,
+            lambda: self.service.run_chaos_experiment(fault, env, service), approval_token,
+        )
+        if isinstance(outcome, ActionResult):
+            return outcome
+        return ActionResult(status="executed", planned_call=call, detail=str(outcome), **base)
+
+    def run_regression_tests(self, service: str | None, approval_token: str | None) -> ActionResult:
+        self.check_kill_switch()
+        tests = [t for t in self.service.list_regression_tests()
+                 if service is None or t.service == service]
+        if not tests:
+            raise ToolError(f"No regression tests for {service or 'any service'}. "
+                            "See list_regression_tests.")
+        for t in tests:
+            self.chaos_target(f"{t.env}/{t.service}")
+        ids = sorted(t.test_id for t in tests)
+        call = CallPreview(service="chaos-pilot", operation="RunRegressionTests",
+                           params={"test_ids": ids})
+        base = dict(tool="run_regression_tests", target=service or "*",
+                    env=",".join(sorted({t.env for t in tests})), action="run_regression_tests",
+                    backend=self.service.name)
+        binding = {"kind": "run_regression_tests", "service": service or "*", "test_ids": ids}
+        summary = f"regression tests {', '.join(ids)}"
+        outcome = self._always_approved_run(
+            base, binding, summary, call,
+            lambda: self.service.run_regression_tests(tests), approval_token,
+        )
+        if isinstance(outcome, ActionResult):
+            return outcome
+        passed = sum(c.passed for c in outcome)
+        return ActionResult(status="executed", planned_call=call, results=outcome,
+                            detail=f"{passed}/{len(outcome)} regression tests passed", **base)
