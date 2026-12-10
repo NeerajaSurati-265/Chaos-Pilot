@@ -28,3 +28,6 @@ chaos-pilot.yaml
 
 # OS
 .DS_Store
+
+# ShopEase load generator output
+shopease/loadgen/results/
